@@ -12,13 +12,13 @@ function required(value, label) {
   }
 }
 
-function checkSlug(slug) {
+export function checkSlug(slug) {
   if (typeof slug !== 'string' || !slugPattern.test(slug) || slug.length > 56) {
     throw new Error('目录名应由小写字母、数字和单连字符组成，长度最多 56 个字符。')
   }
 }
 
-function packageInfo(slug, version) {
+export function packageInfo(slug, version) {
   if (typeof version !== 'string' || !versionPattern.test(version) || version.length > 128) {
     throw new Error(`${slug} 的正式版本应采用主版本.次版本.修订号，例如 1.0.0。`)
   }
@@ -55,6 +55,16 @@ export function checkRegistry(index) {
   }
 }
 
+export function checkUpgrade(slug, previous, version) {
+  packageInfo(slug, version)
+  packageInfo(slug, previous)
+  const before = previous.split('.').map(BigInt)
+  const after = version.split('.').map(BigInt)
+  const i = after.findIndex((part, i) => part !== before[i])
+  if (i < 0) throw new Error(`${slug} 的版本 ${version} 已存在，请提高 manifest.json 中的版本号。`)
+  if (after[i] < before[i]) throw new Error(`${slug} 的版本号必须高于 ${previous}。`)
+}
+
 export function prepareRelease(index, slug, manifest, archive) {
   checkSlug(slug)
   const { id, name, description, version, axonhubVersion } = manifest
@@ -65,6 +75,7 @@ export function prepareRelease(index, slug, manifest, archive) {
   const { tag, url } = packageInfo(slug, version)
   const sha256 = createHash('sha256').update(archive).digest('hex')
   const prior = index.plugins.find(plugin => plugin.id === id)
+  for (const old of prior?.versions ?? []) checkUpgrade(slug, old.version, version)
   const entry = { id, name, description, versions: [{ version, url, sha256, axonhubVersion }, ...(prior?.versions ?? [])] }
   const plugins = prior ? index.plugins.map(plugin => plugin === prior ? entry : plugin) : [...index.plugins, entry]
   const next = { ...index, plugins }
