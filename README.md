@@ -18,20 +18,20 @@
 
 ## 本地检查
 
-安装 Git 和 Node.js 22 或更高版本后，运行以下命令检查目录和发布规则。无需安装 npm 依赖。
+安装 Git 和 Node.js 22.7 或更高版本后，运行以下命令检查市场索引、发布规则和插件行为。无需安装 npm 依赖。
 
 ```sh
 git clone https://github.com/Syh1906/axon-hub-plugins.git
 cd axon-hub-plugins
 node scripts/registry.mjs
-node --test scripts/registry.test.mjs
+node --test
 ```
 
-新插件放在 `plugins/<目录名>/`。本地打包命令和产物位置见[贡献指南](CONTRIBUTING.md)。
+新插件放在 `plugins/<目录名>/`。提交 PR 后会自动检查和试打包。维护者审查并手动合入 `main` 后，工作流自动发布变更的插件并更新市场索引。本地打包和版本要求见[贡献指南](CONTRIBUTING.md)。
 
 ## 项目资料
 
 - [文档索引](docs/index.md)按使用和维护任务列出入口。
-- [发布手册](docs/manuals/release.md)介绍单个插件的试打包、正式发布及中断恢复。
+- [发布手册](docs/manuals/release.md)介绍合并前检查、自动发布和中断恢复。
 - [安全报告](SECURITY.md)说明如何反馈风险和处理敏感信息。
 - 本仓库采用 [Apache License 2.0](LICENSE)。

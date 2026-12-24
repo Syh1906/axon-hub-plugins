@@ -17,4 +17,4 @@
 ## 开发与维护
 
 - [开发、打包与提交](../CONTRIBUTING.md)
-- [发布单个插件与恢复中断的发布](manuals/release.md)
+- [审查插件、自动发布与中断恢复](manuals/release.md)
