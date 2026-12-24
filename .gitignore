@@ -4,6 +4,8 @@
 !.env.example
 *.axplugin
 .pack-plugin-*.tmp
+/extensions/tidegate/tidegate.json
+/extensions/tidegate/tidegate-*-linux-amd64.tar.gz
 node_modules/
 dist/
 coverage/

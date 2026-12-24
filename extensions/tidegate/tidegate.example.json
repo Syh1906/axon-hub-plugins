@@ -1,0 +1,40 @@
+{
+  "routes": [
+    {
+      "model": "atlas",
+      "lanes": [
+        {
+          "apiKeyId": 101,
+          "primaryChannelId": 201,
+          "fallbackChannelId": 202
+        }
+      ],
+      "primary": [
+        "atlas-a",
+        "atlas-b"
+      ],
+      "fallback": [
+        "atlas-standard",
+        "atlas-plus"
+      ]
+    },
+    {
+      "model": "nova",
+      "lanes": [
+        {
+          "apiKeyId": 101,
+          "primaryChannelId": 203,
+          "fallbackChannelId": 203
+        }
+      ],
+      "primary": [
+        "nova-fast"
+      ],
+      "fallback": [
+        "nova-east",
+        "nova-west"
+      ],
+      "nativeRetries": true
+    }
+  ]
+}
