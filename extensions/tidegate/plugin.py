@@ -11,11 +11,12 @@ import tempfile
 HERE = Path(__file__).resolve().parent
 PKG = "internal/server/orchestrator"
 ANCHOR = "\tpipe := processor.PipelineFactory.Pipeline(\n\t\tinbound,\n\t\toutbound,\n\t\tpipelineOpts...,\n\t)"
-HOOK = """    if tidegate.enabled(state) {
-        guard := &tgOutbound{PersistentOutboundTransformer: outbound}
-        wrapped := processor.PipelineFactory.Pipeline(inbound, guard, pipelineOpts...)
-        return &tgPipe{wrapped, guard}, outbound, healthGateTracker
-    }
+SETUP = "\thealthGateTracker := withHealthGate("
+SELECTOR = "selectCandidates(inbound, processor.quotaProvider)"
+HOOK = """\tif tgGuard != nil {
+\t\twrapped := processor.PipelineFactory.Pipeline(inbound, tgGuard, pipelineOpts...)
+\t\treturn &tgPipe{wrapped, tgGuard}, outbound, healthGateTracker
+\t}
 
 """
 TESTS = "^Test(Tidegate|PersistentOutboundTransformer_CanRetry_429|HealthGateOutcome_Boundaries|RateLimitTracking_OnOutboundRawError_429WithoutRetryAfter|PassThroughAnthropicStream_HTTPRetryIsolation|ResponsesContinuationFiltersModelFormatsBeforeHealthGate)"
@@ -30,11 +31,30 @@ def configure(src, tmp):
     package = src / PKG
     source = package / "orchestrator_pipeline.go"
     raw = source.read_text(encoding="utf-8")
-    if raw.count(ANCHOR) != 1 or "tgOutbound" in raw:
+    if any(raw.count(anchor) != 1 for anchor in (ANCHOR, SETUP, SELECTOR)) or "tgGuard" in raw or "tgOutbound" in raw:
         raise SystemExit("Axon pipeline entry changed: review the hook, no build produced.")
+    raw = raw.replace(SELECTOR, "tgSelector")
+    raw = raw.replace(SETUP, f"\ttgGuard, tgSelector := tgWrapSelector(outbound, {SELECTOR})\n" + SETUP)
     patched = tmp / source.name
     patched.write_text(raw.replace(ANCHOR, HOOK + ANCHOR), encoding="utf-8")
     replacements = {str(source): str(patched)}
+
+    # 健康门控依赖 selectionTracker 的具体类型，只在计数入口暂存首选。
+    balancer = package / "load_balancer.go"
+    raw = balancer.read_text(encoding="utf-8")
+    struct = "type LoadBalancer struct {\n"
+    count = "\t\tlb.selectionTracker.IncrementChannelSelection(candidate.Channel.ID)"
+    if raw.count(struct) != 1 or raw.count(count) != 1 or "tgOnSelect" in raw:
+        raise SystemExit("Axon selection tracking changed: review the hook, no build produced.")
+    raw = raw.replace(struct, struct + "\ttgOnSelect func(ChannelSelectionTracker, int)\n")
+    patched = tmp / balancer.name
+    patched.write_text(raw.replace(count, """\t\tif lb.tgOnSelect != nil {
+\t\t\tlb.tgOnSelect(lb.selectionTracker, candidate.Channel.ID)
+\t\t\treturn
+\t\t}
+""" + count), encoding="utf-8")
+    replacements[str(balancer)] = str(patched)
+
     for name in ("config.go", "adapter.go", "guard.go", "guard_test.go"):
         path = package / ("tidegate_" + name)
         if path.exists() or not (HERE / name).is_file():
