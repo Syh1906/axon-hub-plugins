@@ -82,6 +82,19 @@ function releasePlugins(pr, head, slug) {
   return [slug]
 }
 
+export function checkRecovery({ id, version }, merged, head, main, read = git) {
+  if (head !== main) throw new Error('main 已更新，请从最新提交重新发起补发。')
+  // 下架只改索引，插件目录、标签和附件可能都与第一次发布时相同。
+  const commits = read('rev-list', '--first-parent', `${merged}..${head}`, '--', 'registry.json')
+  for (const commit of commits.split('\n').filter(Boolean)) {
+    const index = JSON.parse(read('show', `${commit}:registry.json`))
+    const plugin = index.plugins.find(entry => entry.id === id)
+    if (plugin?.versions.some(v => v.version === version)) {
+      throw new Error(`${id} ${version} 曾经上架，不能补发。请通过新 PR 发布修复版本。`)
+    }
+  }
+}
+
 function describeRelease(slug, manifest, sha256, pr, update, notes) {
   const { name, version, description, axonhubVersion, permissions = [] } = manifest
   const source = `${web}/tree/${pr.merge_commit_sha}/plugins/${slug}`
@@ -178,6 +191,7 @@ function publish(event, head, manual) {
   const file = api('contents/registry.json?ref=main')
   const index = JSON.parse(Buffer.from(file.content, 'base64'))
   const batch = prepareBatch(index, packages, pr)
+  if (manual) checkRecovery(packages[0].manifest, pr.merge_commit_sha, head, api('git/ref/heads/main').object.sha)
   publishBatch(batch, release => upload(release, pr.merge_commit_sha, manual), next => {
     const message = `chore: 发布插件 ${batch.releases.map(r => r.tag).join('、')}（#${pr.number}）`
     const content = Buffer.from(JSON.stringify(next, null, 2) + '\n').toString('base64')

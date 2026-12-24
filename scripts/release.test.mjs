@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { approvedPR, changedPlugins, checkRemoval, prepareBatch, publishBatch } from './release.mjs'
+import { approvedPR, changedPlugins, checkRecovery, checkRemoval, prepareBatch, publishBatch } from './release.mjs'
 
 const pr = {
   number: 12, title: '增加明细导出', merged: true, merged_at: '2026-01-01T00:00:00Z',
@@ -113,4 +113,23 @@ test('保留下架入口，索引 PR 不得新增条目或改写现有版本', (
   const changed = structuredClone(first)
   changed.plugins[0].versions[0].sha256 = 'a'.repeat(64)
   assert.throws(() => checkRemoval(first, changed), /只能下架/)
+})
+
+test('补发只允许从未上架的版本，拒绝恢复已下架的版本或重跑过期任务', () => {
+  const { manifest } = plugin('demo')
+  const other = prepareBatch(empty, [plugin('other'), plugin('demo', '0.9.0')], pr).index
+  const published = prepareBatch(other, [plugin('demo')], pr).index
+  const history = { removed: other, listed: published, earlier: other }
+  function read(...args) {
+    if (args[0] === 'rev-list') {
+      assert.deepEqual(args.slice(1), ['--first-parent', 'merged..head', '--', 'registry.json'])
+      return 'removed\nlisted\nearlier\n'
+    }
+    assert.equal(args[0], 'show')
+    return JSON.stringify(history[args[1].split(':')[0]])
+  }
+  assert.throws(() => checkRecovery(manifest, 'merged', 'head', 'head', read), /曾经上架/)
+  assert.throws(() => checkRecovery(manifest, 'merged', 'head', 'later', read), /最新/)
+  checkRecovery({ ...manifest, version: '1.1.0' }, 'merged', 'head', 'head', read)
+  checkRecovery(manifest, 'merged', 'head', 'head', () => '')
 })
