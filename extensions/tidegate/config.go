@@ -1,3 +1,5 @@
+//go:build tidegate
+
 package orchestrator
 
 import (

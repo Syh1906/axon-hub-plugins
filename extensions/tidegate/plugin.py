@@ -58,7 +58,7 @@ def main():
     with tempfile.TemporaryDirectory(prefix="tidegate-") as folder:
         temp = Path(folder)
         overlay = configure(src, temp)
-        opts = ["-tags=nomsgpack", "-mod=readonly", "-p=6", overlay]
+        opts = ["-tags=nomsgpack,tidegate", "-mod=readonly", "-p=6", overlay]
         # Exercise the same configuration loader as the server, with only
         # the bundled example, never an operator's live routes or stateDir.
         test_env = dict(env, AXONHUB_TIDEGATE_CONFIG=str(HERE / "tidegate.example.json"))

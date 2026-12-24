@@ -1,10 +1,14 @@
+//go:build tidegate
+
 package orchestrator
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"math/rand/v2"
 	"net/http"
+	"slices"
 	"sync"
 	"time"
 
@@ -13,6 +17,7 @@ import (
 	"github.com/looplj/axonhub/llm/pipeline"
 	"github.com/looplj/axonhub/llm/streams"
 	"github.com/tidwall/gjson"
+	"github.com/tidwall/sjson"
 )
 
 // Split only models present in the host's selector result. A clone preserves
@@ -39,14 +44,23 @@ func (w *tgOutbound) alternatives(ctx context.Context, req *llm.Request, r *tgRo
 	}
 	shuffle(primary)
 	shuffle(fallback)
+	// 同档位才按主备排序，避免把可按原档位发送的请求提前降档。
+	ordered := append(primary, fallback...)
+	slices.SortStableFunc(ordered, func(a, b *ChannelModelsCandidate) int {
+		return cmp.Compare(a.tierPreference, b.tierPreference)
+	})
 
 	// Reserve only the first primary. Later choices recheck their gate when
 	// actually dispatched, so one request never holds two half-open probes.
 	var result []*ChannelModelsCandidate
 	var earliest time.Time
-	for _, c := range primary {
+	for _, c := range ordered {
 		model := c.Models[0].ActualModel
 		g := r.gates[model]
+		if g == nil {
+			result = append(result, c)
+			continue
+		}
 		if r.NativeRetries {
 			// Use the ticket already acquired for this primary.
 			if w.active {
@@ -56,7 +70,7 @@ func (w *tgOutbound) alternatives(ctx context.Context, req *llm.Request, r *tgRo
 			}
 			continue
 		}
-		if w.active {
+		if len(result) > 0 {
 			if g.mayEnter() {
 				result = append(result, c)
 			}
@@ -72,7 +86,6 @@ func (w *tgOutbound) alternatives(ctx context.Context, req *llm.Request, r *tgRo
 		w.gate, w.ticket, w.gateModel, w.active = g, ticket, model, true
 		result = append(result, c)
 	}
-	result = append(result, fallback...)
 	if len(result) == 0 {
 		if !earliest.After(time.Now()) {
 			earliest = time.Now().Add(time.Second)
@@ -88,8 +101,8 @@ type tgOutbound struct {
 	*PersistentOutboundTransformer
 	gate              *tgCircuit
 	ticket            tgTicket
-	active, attempted bool
-	last              error
+	active, onPrimary bool
+	lastPrimaryErr    error
 	gateModel         string
 	route             *tgRoute
 }
@@ -140,10 +153,12 @@ func (p *tgPipe) ProcessPrepared(ctx context.Context, req *llm.Request, opts ...
 		}
 	}
 	result, err := p.preparedRequestPipeline.ProcessPrepared(ctx, req, opts...)
-	if !w.active || !w.attempted {
+	if !w.active {
 		return result, err
 	}
-	if err != nil {
+	if !w.onPrimary {
+		w.finishPreviousPrimary(ctx)
+	} else if err != nil {
 		w.finish(ctx, tgClassify(ctx, err), err)
 	} else if result.Stream && result.EventStream != nil {
 		src := result.EventStream
@@ -182,36 +197,40 @@ func (w *tgOutbound) TransformRequest(ctx context.Context, req *llm.Request) (*h
 		return raw, err
 	}
 	selected := w.GetCurrentModelID()
+	// 原生重试可能在备用模型之后再次选中主模型，等重试结束再统计最后一次主模型结果。
+	if w.route.NativeRetries && w.ticket.phase == tgNormal {
+		w.onPrimary = err == nil && selected == w.gateModel
+		return raw, err
+	}
 	if w.active && (err != nil || w.gateModel != selected) {
-		// Seal the previous attempt before a backup can hide its failure.
-		if w.attempted && w.last != nil {
-			w.finish(ctx, tgClassify(ctx, w.last), w.last)
-		} else {
-			w.finish(ctx, tgNeutral, nil)
-		}
+		w.finishPreviousPrimary(ctx)
 	}
 	if err != nil {
 		return nil, err
 	}
-	// A native route can start on a sticky fallback. Observe its first
-	// primary stage once, even if the primary was not the first dispatch.
-	if gate := w.route.gates[selected]; gate != nil && !w.active && (!w.route.NativeRetries || !w.attempted) {
+	if gate := w.route.gates[selected]; gate != nil && !w.active {
 		ticket := gate.enter(ctx)
 		if ticket.phase == tgBypass {
 			return nil, w.skipOpenPrimary(ticket)
 		}
 		w.gate, w.ticket, w.gateModel = gate, ticket, selected
-		w.active, w.last = true, nil
+		w.active, w.lastPrimaryErr = true, nil
 	}
-	if w.active {
-		w.attempted = true
-	}
+	w.onPrimary = w.active
 	return raw, nil
+}
+
+func (w *tgOutbound) finishPreviousPrimary(ctx context.Context) {
+	if w.lastPrimaryErr == nil {
+		w.finish(ctx, tgNeutral, nil)
+		return
+	}
+	w.finish(ctx, tgClassify(ctx, w.lastPrimaryErr), w.lastPrimaryErr)
 }
 
 // Some upstreams return quota errors inside an HTTP 200 SSE stream.
 // Recognize structured error fields only, never model output or message text.
-func tgReadEvent(event *httpclient.StreamEvent) (*httpclient.StreamEvent, error) {
+func tgReadEvent(event *httpclient.StreamEvent, responsesFormat bool) (*httpclient.StreamEvent, error) {
 	if event == nil || !bytes.Contains(event.Data, []byte(`"error"`)) {
 		return event, nil
 	}
@@ -239,14 +258,40 @@ func tgReadEvent(event *httpclient.StreamEvent) (*httpclient.StreamEvent, error)
 			return event, nil
 		}
 	}
+	if responsesFormat && (kind == "response.failed" || kind == "" && event.Type == "response.failed") {
+		// 宿主从终态帧结算用量，并根据是否已输出内容决定能否重试。
+		// 只调整交给 Responses 解码器的副本，避免改动透传给客户端的原始事件。
+		frame := *event
+		data, err := sjson.SetBytes(event.Data, "status", http.StatusTooManyRequests)
+		if err != nil {
+			return nil, err
+		}
+		if kind == "" {
+			data, err = sjson.SetBytes(data, "type", "response.failed")
+			if err != nil {
+				return nil, err
+			}
+		}
+		if code == "" {
+			code = "rate_limit_error"
+		}
+		frame.Data, err = sjson.SetBytes(data, "response.error.code", code)
+		if err != nil {
+			return nil, err
+		}
+		return &frame, nil
+	}
 	return nil, &llm.ResponseError{StatusCode: http.StatusTooManyRequests, Detail: llm.ErrorDetail{
 		Code: code, Type: typ, Message: detail.Get("message").String(),
 	}}
 }
 
 func (w *tgOutbound) TransformStream(ctx context.Context, req *httpclient.Request, source streams.Stream[*httpclient.StreamEvent]) (streams.Stream[*llm.Response], error) {
-	if w.active && w.GetCurrentModelID() == w.gateModel {
-		adapted := streams.MapErr(source, tgReadEvent)
+	if w.active && w.onPrimary {
+		responsesFormat := isResponsesFormat(w.APIFormat())
+		adapted := streams.MapErr(source, func(event *httpclient.StreamEvent) (*httpclient.StreamEvent, error) {
+			return tgReadEvent(event, responsesFormat)
+		})
 		source = httpclient.WithResponseHeaders(preserveDeliveryCapabilities(source, adapted), httpclient.GetResponseHeaders(source))
 	}
 	return w.PersistentOutboundTransformer.TransformStream(ctx, req, source)
@@ -254,8 +299,8 @@ func (w *tgOutbound) TransformStream(ctx context.Context, req *httpclient.Reques
 
 func (w *tgOutbound) FinishDispatchAttempt(err error) {
 	w.PersistentOutboundTransformer.FinishDispatchAttempt(err)
-	if w.active && w.attempted {
-		w.last = err
+	if w.active && w.onPrimary {
+		w.lastPrimaryErr = err
 	}
 }
 

@@ -1,3 +1,5 @@
+//go:build tidegate
+
 package orchestrator
 
 import (
@@ -550,6 +552,19 @@ func TestTidegateManagedPipeline(t *testing.T) {
 		return executorStep{resp: &httpclient.Response{StatusCode: 200, Body: buildMockOpenAIResponse("managed", model, "ok", 1, 2), Headers: http.Header{"Content-Type": {"application/json"}}}}
 	}
 
+	// 同一个主模型可以在另一条渠道上再次被选中，按最后一次主模型结果计数。
+	first := tgFixtureCandidate(t, 201, tgPrimary)
+	first.Channel.Settings.MaxSingleChannelRetries = new(int)
+	second := tgFixtureCandidate(t, 202, tgEast, tgPrimary)
+	second.Priority = 1
+	for range tgThreshold {
+		models, err := run(tgTarget, []*ChannelModelsCandidate{first, second}, []executorStep{failed(), failed(), succeeded(tgPrimary)})
+		require.NoError(t, err)
+		require.Equal(t, []string{tgPrimary, tgEast, tgPrimary}, models)
+	}
+	require.True(t, tgShared.until.IsZero())
+	require.Empty(t, tgShared.recent)
+
 	// An existing sticky mapping can rank a fallback before the primary.
 	sticky := tgFixtureCandidate(t, 202, tgEast, tgPrimary, tgWest)
 	models, err := run(tgTarget, []*ChannelModelsCandidate{sticky}, []executorStep{failed(), failed(), succeeded(tgWest)})
@@ -660,20 +675,141 @@ func (e *tgRateExecutor) DoStream(ctx context.Context, r *httpclient.Request) (s
 	return e.mockExecutor.DoStream(ctx, r)
 }
 
+func tgResponsesFixture(t *testing.T, exec *mockExecutor) (context.Context, *ChatCompletionOrchestrator, *ChannelModelsCandidate, *tgCircuit) {
+	t.Helper()
+	ctx, proc, client, primary := responsesOriginGateway(t, exec)
+	projectID, _ := contexts.GetProjectID(ctx)
+	key := client.APIKey.Create().SetProjectID(projectID).SetName("tidegate-responses").SetKey("fixture-tidegate-responses").SaveX(ctx)
+	ctx = contexts.WithAPIKey(ctx, key)
+	require.NoError(t, proc.SystemService.SetRetryPolicy(ctx, &biz.RetryPolicy{Enabled: true, MaxChannelRetries: 2, LoadBalancerStrategy: "adaptive"}))
+	data, err := json.Marshal(tgConfig{Routes: []tgRoute{{
+		Model: "gpt-4", Primary: []string{"gpt-4"}, Fallback: []string{"backup"},
+		Lanes: []tgLane{{key.ID, primary.Channel.ID, primary.Channel.ID + 1}},
+	}}})
+	require.NoError(t, err)
+	previous := tidegate
+	t.Cleanup(func() { tidegate = previous })
+	tidegate, err = tgParse(data)
+	require.NoError(t, err)
+	return ctx, proc, primary, tidegate["gpt-4"].gates["gpt-4"]
+}
+
+func TestTidegateResponsesQuotaUsage(t *testing.T) {
+	for _, tc := range []struct {
+		name, code  string
+		afterOutput bool
+	}{
+		{"before output", `"6004"`, false},
+		{"after output", `"6004"`, true},
+		{"numeric code", "6004", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			exec := &mockExecutor{}
+			ctx, proc, _, gate := tgResponsesFixture(t, exec)
+			exec.streamEvents = []*httpclient.StreamEvent{
+				{Type: "response.created", Data: []byte(`{"type":"response.created","response":{"id":"resp_1","object":"response","status":"in_progress","model":"gpt-4","output":[]}}`)},
+			}
+			if tc.afterOutput {
+				exec.streamEvents = append(exec.streamEvents, &httpclient.StreamEvent{Type: "response.output_text.delta", Data: []byte(`{"type":"response.output_text.delta","delta":"hello","output_index":0,"content_index":0,"item_id":"msg_1"}`)})
+			}
+			exec.streamEvents = append(exec.streamEvents, &httpclient.StreamEvent{Type: "response.failed", Data: []byte(`{"type":"response.failed","response":{"id":"resp_1","object":"response","status":"failed","model":"gpt-4","error":{"code":` + tc.code + `,"type":"insufficient_quota","message":"quota"},"usage":{"input_tokens":1,"output_tokens":2,"total_tokens":3}}}`)})
+			body := []byte(`{"model":"gpt-4","input":"hi","stream":true}`)
+			res, err := proc.Process(ctx, &httpclient.Request{Method: "POST", Body: body, JSONBody: body})
+			if tc.afterOutput {
+				require.NoError(t, err)
+				s := res.ChatCompletionStream
+				var kinds []string
+				for s.Next() {
+					kinds = append(kinds, gjson.GetBytes(s.Current().Data, "type").String())
+				}
+				require.NoError(t, s.Close())
+				require.Contains(t, kinds, "response.failed")
+			} else {
+				require.Equal(t, http.StatusTooManyRequests, ExtractStatusCodeFromError(err))
+			}
+			require.EqualValues(t, 1, exec.requestCalls.Load())
+			require.Len(t, gate.recent, 1)
+			usage, err := ent.FromContext(ctx).UsageLog.Query().Only(ctx)
+			require.NoError(t, err)
+			require.EqualValues(t, 1, usage.PromptTokens)
+			require.EqualValues(t, 2, usage.CompletionTokens)
+			require.EqualValues(t, 3, usage.TotalTokens)
+		})
+	}
+}
+
+func TestTidegateIncompleteResponses(t *testing.T) {
+	for _, reason := range []string{"max_output_tokens", "content_filter"} {
+		t.Run(reason, func(t *testing.T) {
+			exec := &mockExecutor{}
+			ctx, proc, _, gate := tgResponsesFixture(t, exec)
+			exec.response = &httpclient.Response{StatusCode: 200, Headers: http.Header{"Content-Type": {"application/json"}}, Body: []byte(`{"id":"resp_1","object":"response","status":"incomplete","model":"gpt-4","error":null,"incomplete_details":{"reason":"` + reason + `"},"output":[],"usage":{"input_tokens":1,"output_tokens":16,"total_tokens":17}}`)}
+			body := []byte(`{"model":"gpt-4","input":"hi","max_output_tokens":16}`)
+			for range tgThreshold + 1 {
+				_, err := proc.Process(ctx, &httpclient.Request{Method: "POST", Body: body, JSONBody: body})
+				require.NoError(t, err)
+			}
+			require.EqualValues(t, tgThreshold+1, exec.requestCalls.Load())
+			require.Empty(t, gate.recent)
+			require.True(t, gate.until.IsZero())
+		})
+	}
+}
+
+func TestTidegatePrefersRequestedTier(t *testing.T) {
+	exec := &mockExecutor{response: &httpclient.Response{StatusCode: 200, Headers: http.Header{"Content-Type": {"application/json"}}, Body: []byte(`{"id":"resp_1","object":"response","status":"completed","model":"backup","output":[],"usage":{"input_tokens":1,"output_tokens":2,"total_tokens":3}}`)}}
+	ctx, proc, primary, gate := tgResponsesFixture(t, exec)
+	primary.Channel.Settings = &objects.ChannelSettings{
+		ResponsesTierRoutingEnabled: true, ResponsesServiceTierOverride: objects.ResponsesServiceTierSupported,
+		ResponsesTierSupport: &objects.ResponsesTierSupport{AllowDowngrade: true},
+	}
+	backup := *primary
+	row := *primary.Channel.Channel
+	row.ID++
+	row.Settings = &objects.ChannelSettings{
+		ResponsesTierRoutingEnabled: true, ResponsesServiceTierOverride: objects.ResponsesServiceTierSupported,
+		ResponsesTierSupport: &objects.ResponsesTierSupport{Fast: true, AllowDowngrade: true},
+	}
+	backup.Channel = &biz.Channel{Channel: &row, Outbound: primary.Channel.Outbound}
+	backup.Models = []biz.ChannelModelEntry{{RequestModel: "gpt-4", ActualModel: "backup"}}
+	backup.Priority = 1
+	proc.channelSelector = &staticChannelSelector{candidates: []*ChannelModelsCandidate{primary, &backup}}
+	proc.ChannelService.SetEnabledChannelsForTest([]*biz.Channel{primary.Channel, backup.Channel})
+	body := []byte(`{"model":"gpt-4","input":"hi","service_tier":"priority"}`)
+	_, err := proc.Process(ctx, &httpclient.Request{Method: "POST", Body: body, JSONBody: body})
+	require.NoError(t, err)
+	require.Equal(t, "backup", gjson.GetBytes(exec.lastRequest.Body, "model").String())
+	require.Equal(t, "priority", objects.ServiceTierValue(exec.lastRequest.Body))
+	require.Empty(t, gate.recent)
+}
+
 func TestTidegateFrame(t *testing.T) {
 	for _, raw := range []string{
-		`{"error":{"code":"6004"}}`, `{"error":{"code":429}}`, `{"type":"response.failed","response":{"error":{"code":6000}}}`,
-		`{"type":"response.failed","response":{"error":{"statusCode":429}}}`, `{"error":{"type":"rate_limit_error"}}`,
+		`{"error":{"code":"6004"}}`, `{"error":{"code":429}}`, `{"error":{"type":"rate_limit_error"}}`,
 	} {
-		_, err := tgReadEvent(&httpclient.StreamEvent{Data: []byte(raw)})
+		_, err := tgReadEvent(&httpclient.StreamEvent{Data: []byte(raw)}, true)
 		require.Equal(t, 429, ExtractStatusCodeFromError(err))
+	}
+	for _, raw := range []string{
+		`{"type":"response.failed","response":{"error":{"code":6000}}}`,
+		`{"response":{"error":{"statusCode":429}}}`,
+	} {
+		event := &httpclient.StreamEvent{Type: "response.failed", Data: []byte(raw)}
+		_, err := tgReadEvent(event, false)
+		require.Equal(t, 429, ExtractStatusCodeFromError(err))
+		got, err := tgReadEvent(event, true)
+		require.NoError(t, err)
+		require.Equal(t, raw, string(event.Data))
+		require.Equal(t, "response.failed", gjson.GetBytes(got.Data, "type").String())
+		require.EqualValues(t, 429, gjson.GetBytes(got.Data, "status").Int())
+		require.Equal(t, gjson.String, gjson.GetBytes(got.Data, "response.error.code").Type)
 	}
 	for _, raw := range []string{
 		`{"error":{"code":400,"message":"6004"}}`, `{"type":"response.output_text.delta","delta":"6004"}`,
 		`{"type":"response.completed","response":{"error":null}}`, `{"error":{"code":6004}`, `[DONE]`,
 	} {
 		event := &httpclient.StreamEvent{Data: []byte(raw)}
-		got, err := tgReadEvent(event)
+		got, err := tgReadEvent(event, true)
 		require.NoError(t, err)
 		require.Same(t, event, got)
 	}
@@ -683,7 +819,7 @@ func TestTidegateStream(t *testing.T) {
 	ctx := t.Context()
 	now := time.Now()
 	g := &tgCircuit{now: func() time.Time { return now }, until: now}
-	w := &tgOutbound{PersistentOutboundTransformer: &PersistentOutboundTransformer{state: &PersistenceState{}}, gate: g, ticket: g.enter(ctx), active: true, attempted: true}
+	w := &tgOutbound{PersistentOutboundTransformer: &PersistentOutboundTransformer{state: &PersistenceState{}}, gate: g, ticket: g.enter(ctx), active: true, onPrimary: true}
 	s := &tgStream{Stream: streams.SliceStream([]*httpclient.StreamEvent{}), w: w, ctx: ctx}
 	require.Equal(t, tgBypass, g.enter(ctx).phase)
 	w.state.StreamCompleted = true

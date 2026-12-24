@@ -1,3 +1,5 @@
+//go:build tidegate
+
 // Package orchestrator includes Tidegate only when built with the Go overlay.
 package orchestrator
 
@@ -208,6 +210,10 @@ func tgClassify(ctx context.Context, err error) tgVerdict {
 		return tgFailure
 	}
 	if response, ok := errors.AsType[*llm.ResponseError](err); ok {
+		// 宿主用 502 记录未完成的 Responses 请求，达到输出上限或内容过滤不代表上游故障。
+		if code == http.StatusBadGateway && response.Detail.Code == "incomplete" && response.Detail.Type == "upstream_response_error" {
+			return tgNeutral
+		}
 		switch response.Detail.Code {
 		case "context_length_exceeded", "context_window_exceeded", "invalid_request_error", "input_too_long", "request_too_large", "invalid_argument":
 			return tgNeutral
