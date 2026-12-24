@@ -6,12 +6,15 @@ import (
 	"bytes"
 	"cmp"
 	"context"
+	"errors"
 	"math/rand/v2"
 	"net/http"
 	"slices"
 	"sync"
 	"time"
 
+	"github.com/looplj/axonhub/internal/contexts"
+	"github.com/looplj/axonhub/internal/server/biz"
 	"github.com/looplj/axonhub/llm"
 	"github.com/looplj/axonhub/llm/httpclient"
 	"github.com/looplj/axonhub/llm/pipeline"
@@ -103,6 +106,8 @@ type tgOutbound struct {
 	ticket            tgTicket
 	active, onPrimary bool
 	lastPrimaryErr    error
+	initialTracker    ChannelSelectionTracker
+	attempts          map[int]tgChannelAttempt
 	gateModel         string
 	route             *tgRoute
 }
@@ -112,11 +117,54 @@ type tgPipe struct {
 	out *tgOutbound
 }
 
-func (p *tgPipe) Prepare(ctx context.Context, req *httpclient.Request) (*llm.Request, error) {
-	prepared, err := p.preparedRequestPipeline.Prepare(ctx, req)
-	if err == nil && p.out.state.titleTask && currentWSProbe(ctx) == nil && tidegate.match(p.out.state) != nil {
-		// Do not launch a second title hedge for one monitored request.
-		p.out.state.titleTask = false
+type tgCandidateSelector struct {
+	pipeline.Middleware
+	out *tgOutbound
+}
+
+func tgWrapSelector(outbound *PersistentOutboundTransformer, selector pipeline.Middleware) (*tgOutbound, pipeline.Middleware) {
+	if outbound.state.hedge != nil || !tidegate.enabled(outbound.state) {
+		return nil, selector
+	}
+	w := &tgOutbound{PersistentOutboundTransformer: outbound}
+	return w, &tgCandidateSelector{Middleware: selector, out: w}
+}
+
+func (p *tgCandidateSelector) OnInboundLlmRequest(ctx context.Context, req *llm.Request) (*llm.Request, error) {
+	w := p.out
+	s := w.state
+	if tidegate[s.OriginalModel] == nil || currentWSProbe(ctx) != nil {
+		return p.Middleware.OnInboundLlmRequest(ctx, req)
+	}
+
+	// 宿主选路时就会计数。只在本次请求的副本上暂存首选，等熔断和续聊选路确定首发渠道。
+	original := s.LoadBalancers
+	s.LoadBalancers = make(map[string]*LoadBalancer, len(original))
+	defer func() { s.LoadBalancers = original }()
+	var selected int
+	remember := func(tracker ChannelSelectionTracker, id int) {
+		selected, w.initialTracker = id, tracker
+	}
+	for name, lb := range original {
+		if lb == nil || lb.selectionTracker == nil {
+			s.LoadBalancers[name] = lb
+			continue
+		}
+		local := *lb
+		local.tgOnSelect = remember
+		s.LoadBalancers[name] = &local
+	}
+
+	prepared, err := p.Middleware.OnInboundLlmRequest(ctx, req)
+	if err == nil {
+		// 仅按完整候选匹配一次，标题并发拆出的分支不能单独命中路由。
+		w.route = tidegate.match(s)
+	}
+	if w.route != nil {
+		s.titleTask = false
+	} else if w.initialTracker != nil {
+		w.initialTracker.IncrementChannelSelection(selected)
+		w.initialTracker = nil
 	}
 	return prepared, err
 }
@@ -124,8 +172,8 @@ func (p *tgPipe) Prepare(ctx context.Context, req *httpclient.Request) (*llm.Req
 func (p *tgPipe) ProcessPrepared(ctx context.Context, req *llm.Request, opts ...pipeline.Option) (*pipeline.Result, error) {
 	w := p.out
 	s := w.state
-	r := tidegate.match(s)
-	if currentWSProbe(ctx) != nil || r == nil {
+	r := w.route
+	if r == nil {
 		return p.preparedRequestPipeline.ProcessPrepared(ctx, req, opts...)
 	}
 
@@ -136,7 +184,6 @@ func (p *tgPipe) ProcessPrepared(ctx context.Context, req *llm.Request, opts ...
 			w.finish(ctx, tgNeutral, nil)
 		}
 	}()
-	w.route = r
 	if r.NativeRetries {
 		// Observe the entire primary stage as one verdict. Preserve host
 		// ordering and retries until a trip or a half-open probe.
@@ -145,7 +192,7 @@ func (p *tgPipe) ProcessPrepared(ctx context.Context, req *llm.Request, opts ...
 		w.ticket = w.gate.enter(ctx)
 		w.active = w.ticket.phase != tgBypass
 	}
-	if !r.NativeRetries || w.ticket.phase != tgNormal {
+	if w.splitModels() {
 		var routeErr error
 		s.ChannelModelsCandidates, routeErr = w.alternatives(ctx, req, r)
 		if routeErr != nil {
@@ -156,7 +203,7 @@ func (p *tgPipe) ProcessPrepared(ctx context.Context, req *llm.Request, opts ...
 	if !w.active {
 		return result, err
 	}
-	if !w.onPrimary {
+	if !w.onPrimary || (err != nil && isLocalAdmissionError(err)) {
 		w.finishPreviousPrimary(ctx)
 	} else if err != nil {
 		w.finish(ctx, tgClassify(ctx, err), err)
@@ -171,11 +218,74 @@ func (p *tgPipe) ProcessPrepared(ctx context.Context, req *llm.Request, opts ...
 	return result, err
 }
 
+func (w *tgOutbound) splitModels() bool {
+	return w.route != nil && (!w.route.NativeRetries || w.ticket.phase != tgNormal)
+}
+
 func (w *tgOutbound) SameChannelRetryLimit() (int, bool) {
-	if w.route != nil && (!w.route.NativeRetries || w.ticket.phase != tgNormal) {
+	if w.splitModels() {
 		return 0, true
 	}
 	return w.PersistentOutboundTransformer.SameChannelRetryLimit()
+}
+
+// 分层和试探模式下，同一渠道的多个模型可能隔着其他渠道被选中。
+// 每次重用渠道前，按该渠道上次尝试的状态执行宿主的重试检查。
+type tgChannelAttempt struct {
+	channel *biz.Channel
+	perf    *biz.PerformanceRecord
+}
+
+func (w *tgOutbound) NextChannel(ctx context.Context) error {
+	s := w.state
+	current := w.GetCurrentChannel()
+	if !w.splitModels() || current == nil {
+		return w.PersistentOutboundTransformer.NextChannel(ctx)
+	}
+	if w.attempts == nil {
+		w.attempts = make(map[int]tgChannelAttempt)
+	}
+	attempt := tgChannelAttempt{channel: current}
+	if s.Perf != nil && s.Perf.ChannelID == current.ID {
+		attempt.perf = s.Perf
+	}
+	w.attempts[current.ID] = attempt
+
+	next := s.CurrentCandidateIndex + 1
+	for next < len(s.ChannelModelsCandidates) {
+		candidate := s.ChannelModelsCandidates[next]
+		id := candidate.Channel.ID
+		previous, retried := w.attempts[id]
+		if !retried {
+			break
+		}
+
+		// 切回旧渠道时，当前上下文中的凭据属于刚离开的渠道。
+		retryCtx := ctx
+		if id != current.ID {
+			retryCtx = contexts.ForkRequest(ctx)
+		}
+		candidate.Channel = previous.channel
+		check := PersistentOutboundTransformer{state: &PersistenceState{
+			CurrentCandidate: candidate, ChannelService: s.ChannelService, Perf: previous.perf,
+		}}
+		err := check.refreshChannelBeforeRetry(retryCtx)
+		if err == nil {
+			break
+		}
+		if !errors.Is(err, errChannelUnavailableForRetry) {
+			return err
+		}
+		// 移除同渠道的剩余候选，不占用切换预算，也不把它们记为尝试。
+		remaining := slices.DeleteFunc(s.ChannelModelsCandidates[next:], func(c *ChannelModelsCandidate) bool {
+			return c.Channel.ID == id
+		})
+		s.ChannelModelsCandidates = s.ChannelModelsCandidates[:next+len(remaining)]
+		if len(remaining) == 0 {
+			return err
+		}
+	}
+	return w.PersistentOutboundTransformer.NextChannel(ctx)
 }
 
 func (w *tgOutbound) skipOpenPrimary(ticket tgTicket) error {
@@ -195,6 +305,12 @@ func (w *tgOutbound) TransformRequest(ctx context.Context, req *llm.Request) (*h
 	raw, err := w.PersistentOutboundTransformer.TransformRequest(ctx, req)
 	if w.route == nil {
 		return raw, err
+	}
+	if w.initialTracker != nil {
+		if w.state.CurrentCandidate != nil {
+			w.initialTracker.IncrementChannelSelection(w.state.CurrentCandidate.Channel.ID)
+		}
+		w.initialTracker = nil
 	}
 	selected := w.GetCurrentModelID()
 	// 原生重试可能在备用模型之后再次选中主模型，等重试结束再统计最后一次主模型结果。
@@ -299,7 +415,8 @@ func (w *tgOutbound) TransformStream(ctx context.Context, req *httpclient.Reques
 
 func (w *tgOutbound) FinishDispatchAttempt(err error) {
 	w.PersistentOutboundTransformer.FinishDispatchAttempt(err)
-	if w.active && w.onPrimary {
+	// 本地冷却等准入拒绝没有到达上游，不能覆盖上一次主模型的实际结果。
+	if w.active && w.onPrimary && (err == nil || !isLocalAdmissionError(err)) {
 		w.lastPrimaryErr = err
 	}
 }

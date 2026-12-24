@@ -682,16 +682,248 @@ func tgResponsesFixture(t *testing.T, exec *mockExecutor) (context.Context, *Cha
 	key := client.APIKey.Create().SetProjectID(projectID).SetName("tidegate-responses").SetKey("fixture-tidegate-responses").SaveX(ctx)
 	ctx = contexts.WithAPIKey(ctx, key)
 	require.NoError(t, proc.SystemService.SetRetryPolicy(ctx, &biz.RetryPolicy{Enabled: true, MaxChannelRetries: 2, LoadBalancerStrategy: "adaptive"}))
-	data, err := json.Marshal(tgConfig{Routes: []tgRoute{{
+	tgInstallRoute(t, tgRoute{
 		Model: "gpt-4", Primary: []string{"gpt-4"}, Fallback: []string{"backup"},
 		Lanes: []tgLane{{key.ID, primary.Channel.ID, primary.Channel.ID + 1}},
-	}}})
+	})
+	return ctx, proc, primary, tidegate["gpt-4"].gates["gpt-4"]
+}
+
+func tgInstallRoute(t *testing.T, route tgRoute) {
+	t.Helper()
+	data, err := json.Marshal(tgConfig{Routes: []tgRoute{route}})
 	require.NoError(t, err)
 	previous := tidegate
 	t.Cleanup(func() { tidegate = previous })
 	tidegate, err = tgParse(data)
 	require.NoError(t, err)
-	return ctx, proc, primary, tidegate["gpt-4"].gates["gpt-4"]
+}
+
+// 复用宿主的内存数据库和模拟上游，验证实际选路和调度计数。
+func tgRoutingFixture(t *testing.T, exec pipeline.Executor) (context.Context, *ChatCompletionOrchestrator, *ChannelModelsCandidate, *ChannelModelsCandidate, *tgCircuit) {
+	t.Helper()
+	ctx, proc, db, first, backup := titleGatewayWithBackup(t, exec)
+	projectID, _ := contexts.GetProjectID(ctx)
+	key := db.APIKey.Create().SetProjectID(projectID).SetName("tidegate-routing").SetKey("fixture-tidegate-routing").SaveX(ctx)
+	ctx = contexts.WithAPIKey(ctx, key)
+	policy := proc.SystemService.RetryPolicyOrDefault(ctx)
+	policy.Enabled = true
+	policy.LoadBalancerStrategy = biz.LoadBalancerStrategyRoundRobin
+	proc.roundRobinLoadBalancer = NewLoadBalancer(proc.ChannelService, proc.ChannelService, NewRoundRobinStrategy())
+	require.NoError(t, proc.SystemService.SetRetryPolicy(ctx, policy))
+	route := tgRoute{
+		Model: "gpt-6-luna", Primary: []string{"mapped-primary", "mapped-second"}, Fallback: []string{"entirely-different-model"},
+		Lanes: []tgLane{{key.ID, first.Channel.ID, backup.Channel.ID}},
+	}
+	tgInstallRoute(t, route)
+	return ctx, proc, first, backup, tidegate[route.Model].gates["mapped-primary"]
+}
+
+type tgSwitchExecutor struct {
+	sequenceExecutor
+	beforeFailure func()
+}
+
+func (e *tgSwitchExecutor) Do(ctx context.Context, request *httpclient.Request) (*httpclient.Response, error) {
+	if e.stepIdx == 0 && e.beforeFailure != nil {
+		e.beforeFailure()
+	}
+	return e.sequenceExecutor.Do(ctx, request)
+}
+
+func TestTidegateSplitChannelRetry(t *testing.T) {
+	for _, test := range []struct {
+		name              string
+		disable, noBackup bool
+	}{
+		{name: "enabled"}, {name: "disabled", disable: true}, {name: "no backup", disable: true, noBackup: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			exec := &tgSwitchExecutor{}
+			ctx, proc, first, _, _ := tgRoutingFixture(t, exec)
+			first.Models = append(first.Models, biz.ChannelModelEntry{RequestModel: "gpt-6-luna", ActualModel: "mapped-second"})
+			if test.noBackup {
+				proc.channelSelector = &staticChannelSelector{candidates: []*ChannelModelsCandidate{first}}
+			}
+			if test.disable {
+				exec.beforeFailure = func() {
+					ent.FromContext(ctx).Channel.UpdateOneID(first.Channel.ID).SetStatus(channel.StatusDisabled).SaveX(ctx)
+				}
+			}
+			exec.steps = []executorStep{
+				{err: &httpclient.Error{StatusCode: 503, Body: []byte(`{"error":{"type":"server_error","message":"busy"}}`)}},
+				{resp: &httpclient.Response{StatusCode: 200, Headers: http.Header{"Content-Type": {"application/json"}}, Body: []byte(`{"id":"resp_ok","object":"response","status":"completed","model":"gpt-6-luna","output":[],"usage":{"input_tokens":1,"output_tokens":2,"total_tokens":3}}`)}},
+			}
+			_, err := proc.Process(ctx, &httpclient.Request{Method: "POST", Body: []byte(`{"model":"gpt-6-luna","input":"hi"}`)})
+			if test.noBackup {
+				require.Equal(t, 503, ExtractStatusCodeFromError(err))
+				require.Len(t, exec.requests, 1)
+				return
+			}
+			require.NoError(t, err)
+			require.Len(t, exec.requests, 2)
+			model := func(i int) string { return gjson.GetBytes(exec.requests[i].Body, "model").String() }
+			if test.disable {
+				require.Equal(t, "entirely-different-model", model(1))
+			} else {
+				require.ElementsMatch(t, []string{"mapped-primary", "mapped-second"}, []string{model(0), model(1)})
+			}
+		})
+	}
+}
+
+// 不同档位的候选可能让请求在尝试备用渠道之后回到原渠道。
+func TestTidegateReturnToChannel(t *testing.T) {
+	for _, change := range []string{"disable channel", "disable credential"} {
+		t.Run(change, func(t *testing.T) {
+			ctx, proc, first, backup, _ := tgRoutingFixture(t, &mockExecutor{})
+			client := ent.FromContext(ctx)
+			client.Channel.UpdateOneID(first.Channel.ID).SetCredentials(objects.ChannelCredentials{APIKeys: []string{"fixture-old", "fixture-current"}}).SaveX(ctx)
+			first.Channel = retryGuardSnapshot(t, ctx, proc.ChannelService, first.Channel.ID)
+			last := *first
+			last.Models = []biz.ChannelModelEntry{{RequestModel: "gpt-6-luna", ActualModel: "mapped-second"}}
+			s := &PersistenceState{
+				ChannelService: proc.ChannelService, CurrentCandidate: first,
+				ChannelModelsCandidates: []*ChannelModelsCandidate{first, backup, &last},
+				LlmRequest:              &llm.Request{Model: "gpt-6-luna"},
+				Perf:                    &biz.PerformanceRecord{ChannelID: first.Channel.ID, APIKey: "fixture-old"},
+			}
+			w := &tgOutbound{PersistentOutboundTransformer: &PersistentOutboundTransformer{state: s}, route: tidegate["gpt-6-luna"]}
+			require.NoError(t, w.NextChannel(ctx))
+			require.Same(t, backup, s.CurrentCandidate)
+			if change == "disable channel" {
+				client.Channel.UpdateOneID(first.Channel.ID).SetStatus(channel.StatusDisabled).SaveX(ctx)
+				require.ErrorIs(t, w.NextChannel(ctx), errChannelUnavailableForRetry)
+				require.Same(t, backup, s.CurrentCandidate)
+				return
+			}
+			client.Channel.UpdateOneID(first.Channel.ID).SetDisabledAPIKeys([]objects.DisabledAPIKey{{Key: "fixture-old"}}).SaveX(ctx)
+			// 备用渠道恰好使用仍可用的值，不能用它判断原渠道上次尝试是否已失效。
+			ctx = contexts.WithChannelAPIKey(ctx, "fixture-current")
+			s.Perf = &biz.PerformanceRecord{ChannelID: backup.Channel.ID, APIKey: "fixture-current"}
+			require.NoError(t, w.NextChannel(ctx))
+			require.Same(t, &last, s.CurrentCandidate)
+			require.NotSame(t, first.Channel, last.Channel)
+			require.Equal(t, "fixture-current", authorizationCredential(t, ctx, last.Channel))
+		})
+	}
+}
+
+type tgObserveSelection func()
+
+func (f tgObserveSelection) GetEnabledPrompts(context.Context, int) ([]*ent.Prompt, error) {
+	f()
+	return nil, nil
+}
+
+func TestTidegateHealthGateSession(t *testing.T) {
+	exec := &mockExecutor{response: &httpclient.Response{StatusCode: 200, Headers: http.Header{"Content-Type": {"application/json"}}, Body: []byte(`{"id":"resp_ok","object":"response","status":"completed","model":"mapped-primary","output":[],"usage":{"input_tokens":1,"output_tokens":2,"total_tokens":3}}`)}}
+	ctx, proc, first, backup, _ := tgRoutingFixture(t, exec)
+	policy := proc.SystemService.RetryPolicyOrDefault(ctx)
+	policy.LoadBalancerStrategy = biz.LoadBalancerStrategyHealthGated
+	policy.TraceStickyMode = biz.TraceStickyPreferPreviousChannel
+	policy.HealthGate.OwnerFailoverThreshold = 2
+	require.NoError(t, proc.SystemService.SetRetryPolicy(ctx, policy))
+	// 会话原渠道已禁用复用且不在本次候选内，宿主仍需查询它的当前设置。
+	backup.Channel.Settings = &objects.ChannelSettings{DisableSessionReuse: true}
+	proc.channelSelector = &staticChannelSelector{candidates: []*ChannelModelsCandidate{first}}
+	ctx = contexts.WithTrace(ctx, &ent.Trace{ID: 10, ThreadID: 20})
+	setHealthGateSessionOwner(proc.RequestService, ctx, 20, 10, biz.SessionOwner{ChannelID: backup.Channel.ID})
+	tidegate["gpt-6-luna"].Lanes[0].Front = first.Channel.ID + 100
+	// 未命中路由时，进入选路后的提示词处理前应已完成首选计数。
+	var selected int64
+	proc.PromptProvider = tgObserveSelection(func() {
+		metrics, err := proc.ChannelService.GetChannelMetrics(ctx, first.Channel.ID)
+		require.NoError(t, err)
+		selected = metrics.RequestCount
+	})
+	_, err := proc.Process(ctx, &httpclient.Request{Method: "POST", Body: []byte(`{"model":"gpt-6-luna","input":"hi"}`)})
+	require.NoError(t, err)
+	require.EqualValues(t, 1, selected)
+	owner, found, err := proc.RequestService.GetSessionOwner(ctx, 20, 10)
+	require.NoError(t, err)
+	require.True(t, found)
+	require.Equal(t, first.Channel.ID, owner.ChannelID)
+}
+
+func TestTidegateTitleSelection(t *testing.T) {
+	for _, test := range []struct {
+		name                 string
+		mixed, open, limited bool
+		want                 []string
+	}{
+		{name: "normal", want: []string{"mapped-primary"}},
+		{name: "open", open: true, want: []string{"entirely-different-model"}},
+		{name: "mixed bypasses circuit", mixed: true, open: true, want: []string{"mapped-primary"}},
+		{name: "mixed ignores 429", mixed: true, limited: true, want: []string{"mapped-primary", "entirely-different-model"}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			exec := &titleTestExecutor{}
+			ctx, proc, first, backup, gate := tgRoutingFixture(t, exec)
+			if test.mixed {
+				tidegate["gpt-6-luna"].Lanes[0].Base = backup.Channel.ID + 100
+			}
+			if test.open {
+				gate.until = time.Now().Add(time.Hour)
+			}
+			if test.limited {
+				exec.startErrors = map[string]error{"mapped-primary": &httpclient.Error{StatusCode: 429}}
+			}
+			req := &httpclient.Request{Method: "POST", Headers: http.Header{"X-Codex-Turn-Metadata": {`{"thread_source":"thread_title"}`}}, Body: []byte(`{"model":"gpt-6-luna","stream":true,"input":"title"}`)}
+			res, err := proc.Process(ctx, req)
+			require.NoError(t, err)
+			s := res.ChatCompletionStream
+			for s.Next() {
+				_ = s.Current()
+			}
+			if ack, ok := s.(streams.DeliveryAcknowledger); ok {
+				ack.AcknowledgeDelivery()
+			}
+			require.NoError(t, s.Close())
+			exec.mu.Lock()
+			defer exec.mu.Unlock()
+			require.Equal(t, test.want, exec.models)
+			require.Empty(t, gate.recent)
+			if !test.mixed {
+				primaryCount, err := proc.ChannelService.GetChannelMetrics(ctx, first.Channel.ID)
+				require.NoError(t, err)
+				backupCount, err := proc.ChannelService.GetChannelMetrics(ctx, backup.Channel.ID)
+				require.NoError(t, err)
+				if test.open {
+					require.Zero(t, primaryCount.RequestCount)
+					require.EqualValues(t, 1, backupCount.RequestCount)
+				} else {
+					require.EqualValues(t, 1, primaryCount.RequestCount)
+					require.Zero(t, backupCount.RequestCount)
+				}
+			}
+		})
+	}
+}
+
+func TestTidegateNativeCooldown(t *testing.T) {
+	exec := &mockExecutor{err: &httpclient.Error{StatusCode: 429, Headers: http.Header{"Retry-After": {"10"}}, Body: []byte(`{"error":{"type":"rate_limit_exceeded","message":"limited"}}`)}}
+	ctx, proc, first, gate := tgResponsesFixture(t, exec)
+	tidegate["gpt-4"].NativeRetries = true
+	retries := 1
+	first.Channel.Settings = &objects.ChannelSettings{MaxSingleChannelRetries: &retries, RetryableStatusCodes: []int{429}}
+	send := func() {
+		_, err := proc.Process(ctx, &httpclient.Request{Method: "POST", Body: []byte(`{"model":"gpt-4","input":"hi"}`)})
+		require.Error(t, err)
+		require.True(t, isLocalAdmissionError(err))
+	}
+	proc.rateLimitTracker = NewChannelRequestTracker()
+	proc.rateLimitTracker.SetCooldown(first.Channel.ID, time.Now().Add(time.Minute))
+	send()
+	require.Zero(t, exec.requestCalls.Load())
+	require.Empty(t, gate.recent)
+	for range tgThreshold + 1 {
+		// 每笔请求开始时上次冷却已结束，只有本笔的同渠道重试会被本地拦截。
+		proc.rateLimitTracker = NewChannelRequestTracker()
+		send()
+	}
+	require.True(t, gate.until.After(time.Now()))
+	require.EqualValues(t, tgThreshold, exec.requestCalls.Load())
 }
 
 func TestTidegateResponsesQuotaUsage(t *testing.T) {
