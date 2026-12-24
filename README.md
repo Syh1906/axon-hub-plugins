@@ -1,26 +1,16 @@
 # AxonHub 插件市场
 
-> Parent: 无
-> Audience: user — 安装和维护 AxonHub 插件的用户
-> Genre: manual — 查找插件、安装版本包和校验目录
-> Persistence: durable — 覆盖多个插件版本
-> Describes: current — 以已发布的插件和现有工具为准
-> Visibility: public — 公开使用说明
-> Maintain: living — 随安装和发布方式更新
+这里提供 [AxonHub](https://github.com/Syh1906/axon-hub) 的可选插件。站点所有者可以按需安装、授权和升级，每个插件独立发布。
 
-这里集中维护 [Syh1906/axon-hub](https://github.com/Syh1906/axon-hub) 的可选插件。每个插件都有自己的源码、版本和安装包，管理员可以单独安装、授权和升级。
+[查看插件源码](plugins/) · [下载已发布版本](https://github.com/Syh1906/axon-hub-plugins/releases) · [安装指南](docs/manuals/install.md) · [提交问题](https://github.com/Syh1906/axon-hub-plugins/issues)
 
-[浏览插件源码](plugins/) · [下载版本包](https://github.com/Syh1906/axon-hub-plugins/releases) · [查看市场索引](registry.json) · [提交问题](https://github.com/Syh1906/axon-hub-plugins/issues)
+## 查找和安装插件
 
-## 安装一个插件
+在 AxonHub 的「插件 → 插件市场」里查找来源为 **Syh1906** 的插件。打开插件说明，确认宿主版本和所需权限后安装并启用。
 
-先从 [市场索引](registry.json) 选定插件和版本。`plugins` 为空表示还没有正式上架的插件。每个版本的 `url` 指向可安装的 `.axplugin` 文件，`sha256` 用来核对下载内容。
+[市场索引](registry.json)列出已上架的插件和版本。`plugins` 为空时，表示尚无正式上架的插件。源码目录也可能包含仍在测试的插件。
 
-1. 打开对应插件的说明，核对宿主版本、所需权限和升级影响。
-2. 下载 `.axplugin` 并核对文件摘要。GitHub 自动生成的源码压缩包不能直接安装。
-3. 用站点所有者账号打开「插件 → 已安装 → 上传插件包」。填写必要配置，核对权限后启用。
-
-完整步骤见[安装、升级与停用](docs/manuals/install.md)。仅在宿主已接入本索引时，才能直接从内置插件市场选择这里的插件。
+如果宿主尚未接入本市场，可从对应版本下载 `.axplugin` 文件，按[安装指南](docs/manuals/install.md)核对 SHA-256，再通过「插件 → 已安装 → 上传插件包」安装。GitHub 自动生成的源码压缩包不能直接安装。
 
 ## 本地检查
 

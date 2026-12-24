@@ -1,0 +1,40 @@
+* { box-sizing: border-box }
+body {
+  margin: 0; height: 100dvh; overflow: hidden;
+  display: flex; flex-direction: column; gap: 12px;
+  font: 14px/1.45 var(--font-sans, system-ui); color: var(--foreground);
+}
+#scope, #hint { color: var(--muted-foreground) }
+#hint, #status { font-size: 13px }
+#status:empty { display: none }
+#editor { padding-bottom: 12px; border-bottom: 1px solid var(--border) }
+.controls { display: grid; grid-template-columns: 112px 146px minmax(0, 190px); gap: 12px; align-items: center; margin-bottom: 9px }
+label, #title, td:last-child { font-weight: 600 }
+button, input, select {
+  min-width: 0; font: inherit; color: inherit;
+  border: 1px solid var(--border); border-radius: 9px;
+  background: var(--background); padding: 7px 12px;
+}
+button, select { cursor: pointer }
+button:disabled { opacity: .55; cursor: default }
+:focus-visible { outline: 2px solid var(--ring); outline-offset: -2px }
+main { min-height: 72px; overflow: auto; border: 1px solid var(--border); border-radius: 12px }
+table { border-spacing: 0; width: 100%; font-variant-numeric: tabular-nums; font-size: 13px }
+td, th { padding: 10px 12px; text-align: right; white-space: nowrap }
+th { text-align: right; position: sticky; top: 0; background: var(--muted); font-weight: 500 }
+td:first-child, th:first-child { text-align: left }
+td:first-child { max-width: 170px; overflow-wrap: anywhere; white-space: normal }
+tr + tr td { border-top: 1px solid var(--border) }
+td.error, #status { color: var(--destructive); white-space: normal }
+footer { margin-top: auto; display: flex; justify-content: end; gap: 10px }
+#save { color: var(--primary-foreground); background: var(--primary); border-color: transparent }
+@media (max-width: 520px) {
+  .controls { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 5px }
+  label { grid-column: 1 / -1 }
+  body { gap: 8px; overflow: auto }
+  td, th { padding: 8px }
+}
+@media (max-height: 390px) {
+  body { overflow: auto }
+  footer { position: sticky; bottom: 0; background: var(--background) }
+}

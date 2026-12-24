@@ -1,0 +1,47 @@
+import { readAllowance } from './ui/settings.js';
+
+// 月榜按浮点数汇总。整月合计只在这里按额度精度四舍五入一次。
+function costUnits(cost) {
+  const negative = cost.startsWith('-');
+  const [whole, fraction = ''] = (negative ? cost.slice(1) : cost).split('.');
+  let units = BigInt(whole + fraction.slice(0, 8).padEnd(8, '0'));
+  if (fraction[8] >= '5') units += 1n;
+  return negative ? -units : units;
+}
+
+function amount(units) {
+  return units === null ? null : Number(String(units) + 'e-8');
+}
+
+export function groupReport(batch) {
+  const en = batch.exportLocale === 'en';
+  return batch.groups.map(group => {
+    let quota;
+    try {
+      quota = readAllowance(group.config, batch.currency, batch.month);
+    } catch (error) {
+      if (error.message !== 'invalid' && error.message !== 'limit') throw error;
+    }
+    const usage = group.unpriced ? null : costUnits(group.cost);
+    const limit = quota?.total ?? null;
+    const complete = usage !== null && limit !== null;
+    const covered = complete ? (usage < limit ? usage : limit) : null;
+    let status;
+    if (!quota) status = en ? 'Invalid settings' : '配置异常';
+    else if (group.unpriced) status = en ? 'Needs review' : '待核验';
+    else if (limit === null) status = en ? 'Not set' : '未设置';
+    else status = en ? 'Priced' : '已计价';
+    return {
+      groupID: group.groupID,
+      values: {
+        cost: amount(usage),
+        allowance: amount(limit),
+        covered: amount(covered),
+        excess: covered === null ? null : amount(usage - covered),
+        fixed: limit === null ? null : amount(quota.fixed),
+        temporary: limit === null ? null : amount(quota.temporary),
+        status,
+      },
+    };
+  });
+}
