@@ -1,0 +1,13 @@
+# 本地配置、依赖和打包产物
+.env
+.env.*
+!.env.example
+*.axplugin
+.pack-plugin-*.tmp
+node_modules/
+dist/
+coverage/
+*.log
+.DS_Store
+.idea/
+.vscode/

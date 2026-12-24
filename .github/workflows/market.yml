@@ -1,0 +1,96 @@
+name: 插件市场
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      plugin:
+        description: 插件目录名（plugins 下的一级目录）
+        required: true
+        type: string
+      publish:
+        description: 发布版本并更新市场索引，未勾选时只试打包
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: 检查市场索引和发布规则
+        run: |
+          node scripts/registry.mjs
+          node --test scripts/registry.test.mjs
+
+  package:
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
+    needs: check
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    concurrency: market-release
+    permissions:
+      contents: write
+    env:
+      SLUG: ${{ inputs.plugin }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: 核对插件目录
+        run: |
+          [[ "$SLUG" =~ ^[a-z0-9]+(-[a-z0-9]+)*$ && ${#SLUG} -le 56 ]]
+          [[ "$(realpath "plugins/$SLUG")" == "$GITHUB_WORKSPACE/plugins/$SLUG" ]]
+          test -f "plugins/$SLUG/manifest.json"
+      - name: 获取宿主打包器
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: Syh1906/axon-hub
+          ref: 09dc85077eedf169cfe48f84746ac00452482377
+          sparse-checkout: cmd/pack-plugin
+          path: .host
+          persist-credentials: false
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version-file: .host/cmd/pack-plugin/go.mod
+          cache-dependency-path: .host/cmd/pack-plugin/go.sum
+      - name: 打包并生成候选索引
+        run: |
+          go run -C .host/cmd/pack-plugin . "$GITHUB_WORKSPACE/plugins/$SLUG" -o "$RUNNER_TEMP/package.axplugin"
+          node scripts/registry.mjs "$SLUG" "$RUNNER_TEMP/package.axplugin" > "$RUNNER_TEMP/registry.json"
+          version=$(jq -r .version "plugins/$SLUG/manifest.json")
+          asset="$SLUG-$version.axplugin"
+          mv "$RUNNER_TEMP/package.axplugin" "$RUNNER_TEMP/$asset"
+          echo "TAG=$SLUG-v$version" >> "$GITHUB_ENV"
+          echo "ASSET=$asset" >> "$GITHUB_ENV"
+          sha256sum "$RUNNER_TEMP/$asset" | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: 上传版本包并核对下载内容
+        if: inputs.publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          test "$(gh api "repos/$GITHUB_REPOSITORY/commits/main" --jq .sha)" = "$GITHUB_SHA"
+          tags=$(git ls-remote --tags origin "refs/tags/$TAG")
+          test -z "$tags"
+          gh release create "$TAG" "$RUNNER_TEMP/$ASSET" --repo "$GITHUB_REPOSITORY" \
+            --target "$GITHUB_SHA" --title "$TAG" --latest=false \
+            --notes "安装前请阅读 [插件说明](https://github.com/$GITHUB_REPOSITORY/tree/$GITHUB_SHA/plugins/$SLUG)。SHA-256 $(sha256sum "$RUNNER_TEMP/$ASSET" | cut -d ' ' -f 1)"
+          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --pattern "$ASSET" --dir "$RUNNER_TEMP/download"
+          cmp "$RUNNER_TEMP/$ASSET" "$RUNNER_TEMP/download/$ASSET"
+      - name: 仅在原索引未变时更新目录
+        if: inputs.publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          jq -n --rawfile registry "$RUNNER_TEMP/registry.json" \
+            --arg sha "$(git rev-parse HEAD:registry.json)" --arg message "chore: 发布插件 $TAG" \
+            '{branch:"main",message:$message,sha:$sha,content:($registry|@base64)}' |
+            gh api --method PUT "repos/$GITHUB_REPOSITORY/contents/registry.json" --input - --jq .commit.html_url
