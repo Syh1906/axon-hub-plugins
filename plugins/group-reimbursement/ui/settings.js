@@ -18,13 +18,21 @@ export function reportingPeriod(serverTime, timezone) {
 
 const maxUnits = 999999999999999n;
 
-export function parseAmount(value) {
+export function parseAmount(value, signed = false) {
   const text = value.trim();
-  if (!/^\d+(?:\.\d{1,8})?$/.test(text)) throw new Error('amount');
-  const [whole, fraction = ''] = text.split('.');
+  const magnitude = signed ? text.replace(/^[+-]/, '') : text;
+  if (!/^\d+(?:\.\d{1,8})?$/.test(magnitude)) throw new Error(signed ? 'delta' : 'amount');
+  const [whole, fraction = ''] = magnitude.split('.');
   const units = BigInt(whole + fraction.padEnd(8, '0'));
   if (units > maxUnits) throw new Error('limit');
-  return units;
+  return text.startsWith('-') ? -units : units;
+}
+
+export function inputAmount(units) {
+  if (units === null) return '';
+  const digits = units.toString().padStart(9, '0');
+  const fraction = digits.slice(-8).replace(/0+$/, '');
+  return digits.slice(0, -8) + (fraction ? '.' + fraction : '');
 }
 
 export function previewFormatter(locale, currency, decimals) {
@@ -34,13 +42,14 @@ export function previewFormatter(locale, currency, decimals) {
   return units => format.format(Number(units) / 1e8);
 }
 
-function readUnits(text) {
-  if (typeof text !== 'string' || !/^\d{1,15}$/.test(text)) throw new Error('invalid');
+function readUnits(text, signed = false) {
+  if (typeof text !== 'string' || !(signed ? /^-?\d{1,15}$/ : /^\d{1,15}$/).test(text)) throw new Error('invalid');
   return BigInt(text);
 }
 
 function allowance(fixed, temporary) {
   const total = (fixed ?? 0n) + temporary;
+  if (total < 0n) throw new Error('negative');
   if (total > maxUnits) throw new Error('limit');
   return { fixed, temporary, total: fixed === null && temporary === 0n ? null : total };
 }
@@ -62,7 +71,7 @@ export function readAllowance(config, currency, month) {
   const record = history[key];
   if (!record || typeof record !== 'object') throw new Error('invalid');
   // 只沿用最近一次设置的固定额。过期的临时额不参与本月计算。
-  return allowance(record.fixed === null ? null : readUnits(record.fixed), key === month ? readUnits(record.temporary) : 0n);
+  return allowance(record.fixed === null ? null : readUnits(record.fixed), key === month ? readUnits(record.temporary, true) : 0n);
 }
 
 export function readGroup(row, currency, month) {
@@ -72,8 +81,8 @@ export function readGroup(row, currency, month) {
 
 export function previewGroup(row, currency, month, current, fixed, temporary, append) {
   const next = allowance(
-    fixed ?? current.fixed,
-    temporary === null ? current.temporary : append ? current.temporary + temporary : temporary,
+    fixed === undefined ? current.fixed : fixed,
+    temporary === undefined ? current.temporary : append ? current.temporary + temporary : temporary,
   );
   if (next.fixed === current.fixed && next.temporary === current.temporary) return next;
   const record = { fixed: next.fixed?.toString() ?? null, temporary: next.temporary.toString() };

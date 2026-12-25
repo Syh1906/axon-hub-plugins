@@ -3,21 +3,22 @@
   "id": "syh1906.group-reimbursement",
   "name": "分组额度报销管理",
   "description": "按密钥分组设置每月固定和本月临时报销额度，在用量页及分组月榜核对超额费用，随 Excel 导出明细。",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "axonhubVersion": "^1.0.0",
   "pluginApiVersion": 1,
-  "permissions": ["write_group_settings", "show_group_summary", "show_group_columns"],
+  "permissions": ["write_group_settings", "show_group_list", "show_group_summary", "show_group_columns"],
   "ui": {
     "actions": [{
       "key": "reimbursement",
       "slot": "key-group.actions",
       "supportsBatch": true,
       "title": { "zh-CN": "报销额度", "en": "Reimbursement" },
-      "effect": { "type": "dialog", "entry": "ui/index.html" }
+      "effect": { "type": "popover", "entry": "ui/index.html" }
     }],
     "groupReport": {
       "title": { "zh-CN": "本月报销", "en": "Monthly reimbursement" },
       "fields": [
+        { "key": "reimbursement", "title": { "zh-CN": "报销额度", "en": "Reimbursement" }, "type": "money", "slots": ["key-group.columns"] },
         { "key": "cost", "title": { "zh-CN": "本月使用", "en": "Monthly usage" }, "type": "money", "slots": ["key-group.usage.summary"] },
         { "key": "allowance", "title": { "zh-CN": "可报销额度", "en": "Allowance" }, "type": "money", "slots": ["key-group.usage.summary", "leaderboard.key-group.columns"], "export": true },
         { "key": "covered", "title": { "zh-CN": "额度内费用", "en": "Covered" }, "type": "money", "slots": ["key-group.usage.summary"], "export": true },

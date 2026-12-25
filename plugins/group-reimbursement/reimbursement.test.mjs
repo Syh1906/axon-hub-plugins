@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { groupReport } from './plugin.js';
-import { parseAmount, readGroup, previewGroup, reportingPeriod, previewFormatter } from './ui/settings.js';
+import { parseAmount, readGroup, previewGroup, reportingPeriod, previewFormatter, inputAmount } from './ui/settings.js';
 
 const month = '2026-12';
 const row = { status: 'ok', groupID: 5, version: '', value: null };
@@ -9,13 +9,64 @@ const row = { status: 'ok', groupID: 5, version: '', value: null };
 function adjust(original, fixed, extra, append = false, period = month) {
   const current = readGroup(original, 'USD', period);
   return previewGroup(original, 'USD', period, current,
-    fixed === null ? null : parseAmount(fixed), extra === null ? null : parseAmount(extra), append);
+    fixed === null ? undefined : parseAmount(fixed), extra === null ? undefined : parseAmount(extra, append), append);
 }
 
 function report(config, period = month, cost = '186.5', unpriced = 0, currency = 'USD') {
   const groups = [{ groupID: 5, cost, unpriced, config }];
   return groupReport({ groups, month: period, currency })[0].values;
 }
+
+test('分组列表只取本月配置，增减可跨过固定额，但总额不能为负', () => {
+  const value = adjust(row, '100', '30').change.value;
+  const next = adjust({ ...row, value }, null, '-50', true).change;
+  const list = groupReport({ slot: 'key-group.columns', month, currency: 'USD',
+    groups: [{ groupID: 5, config: next.value }, { groupID: 7, config: null }] });
+  assert.deepEqual(list.map(r => r.values.reimbursement), [80, null]);
+  assert.equal(report(next.value).temporary, -20);
+  assert.equal(report(next.value).excess, 106.5);
+  assert.equal(report(next.value, '2027-01').allowance, 100);
+  assert.equal(adjust({ ...row, ...next }, null, '+10', true).total, parseAmount('90'));
+  assert.equal(adjust({ ...row, ...next }, null, '-80', true).total, 0n);
+  assert.throws(() => adjust({ ...row, ...next }, null, '-80.00000001', true), /negative/);
+  assert.throws(() => adjust({ ...row, ...next }, '19', null), /negative/);
+  assert.equal(inputAmount(parseAmount('9999999.99999999')), '9999999.99999999');
+  assert.equal(inputAmount(parseAmount('0.00000001')), '0.00000001');
+  assert.equal(inputAmount(null), '');
+  assert.equal(inputAmount(0n), '0');
+});
+
+test('同页异常配置只标记对应分组，其他行保留金额、未设置和零的区别', () => {
+  const broken = { USD: { [month]: { fixed: 'bad', temporary: '0' } } };
+  const groups = [
+    { groupID: 5, config: adjust(row, '100', '30').change.value },
+    { groupID: 7, config: broken },
+    { groupID: 9, config: null },
+    { groupID: 11, config: adjust(row, '0', null).change.value },
+  ];
+  assert.deepEqual(groupReport({ slot: 'key-group.columns', currency: 'USD', month, groups }), [
+    { groupID: 5, values: { reimbursement: 130 } },
+    { groupID: 7, unavailable: true },
+    { groupID: 9, values: { reimbursement: null } },
+    { groupID: 11, values: { reimbursement: 0 } },
+  ]);
+  assert.equal(report(broken).status, '配置异常');
+});
+
+test('移除固定不回退到旧月份，移除临时恢复原值，两项均移除才是未设置', () => {
+  const old = adjust(row, '100', '30', false, '2026-11').change.value;
+  const current = { ...row, value: adjust({ ...row, value: old }, null, '20', true).change.value };
+  const clear = (target, fixed, temporary) =>
+    previewGroup(target, 'USD', month, readGroup(target, 'USD', month), fixed, temporary, false).change.value;
+  const tempOnly = clear(current, null);
+  assert.equal(report(tempOnly).allowance, 20);
+  assert.equal(report(tempOnly, '2027-01').allowance, null);
+  assert.equal(report(clear(current, undefined, 0n)).allowance, 100);
+  const cleared = clear(current, null, 0n);
+  assert.equal(report(cleared).allowance, null);
+  assert.equal(report(cleared, '2026-11').allowance, 130);
+  assert.equal(report(cleared, '2027-01').allowance, null);
+});
 
 test('追加生成带版本的目标总额，重复预览和回读不叠加', () => {
   const first = adjust(row, '100', '30').change;
