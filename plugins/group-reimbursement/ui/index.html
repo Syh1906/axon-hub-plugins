@@ -7,6 +7,18 @@
   <link rel="stylesheet" href="./style.css">
 </head>
 <body>
+  <form id="quick" hidden>
+    <header><strong id="quick-title"></strong><span id="group"></span></header>
+    <div class="modes">
+      <button type="button" id="set-fixed"></button>
+      <button type="button" id="adjust"></button>
+    </div>
+    <label for="amount" id="amount-label"></label>
+    <input id="amount" autocomplete="off" maxlength="24" aria-describedby="sign status">
+    <small id="sign"></small>
+    <div id="preview" aria-live="polite"></div>
+    <button type="button" id="remove"></button>
+  </form>
   <div id="scope"></div>
   <form id="editor" hidden>
     <div class="controls">
@@ -22,7 +34,7 @@
     <div id="hint"></div>
   </form>
   <div id="title"></div>
-  <main>
+  <main hidden>
     <table><thead><tr id="head"></tr></thead><tbody id="rows"></tbody></table>
   </main>
   <div id="status" role="status"></div>

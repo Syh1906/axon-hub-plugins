@@ -28,6 +28,29 @@ tr + tr td { border-top: 1px solid var(--border) }
 td.error, #status { color: var(--destructive); white-space: normal }
 footer { margin-top: auto; display: flex; justify-content: end; gap: 10px }
 #save { color: var(--primary-foreground); background: var(--primary); border-color: transparent }
+.compact {
+  background: var(--popover); color: var(--popover-foreground);
+  padding: 14px 16px 16px; gap: 8px; overflow: auto;
+}
+.compact #scope, .compact #title, .compact small:empty { display: none }
+#quick:not([hidden]) { display: flex; flex-direction: column; gap: 9px }
+#quick header { display: flex; align-items: center; justify-content: space-between; gap: 10px }
+#quick-title { white-space: nowrap; font-size: 16px }
+#group, #quick small { color: var(--muted-foreground); font-size: 12px }
+#group { overflow: hidden; white-space: nowrap; text-overflow: ellipsis }
+.modes { display: flex; border-radius: 16px; padding: 3px; background: var(--muted) }
+.modes button, #remove { background: transparent; border: none; padding: 4px; border-radius: 13px }
+.modes button { flex: 1; line-height: 20px }
+.modes [aria-pressed=true] { background: var(--primary); color: var(--primary-foreground) }
+#amount { border-color: var(--input); width: 100%; box-shadow: var(--shadow-xs) }
+#amount:disabled { opacity: .6 }
+#amount[aria-invalid=true] { border-color: var(--destructive) }
+#quick label { font-weight: 500 }
+#sign { margin-top: -5px }
+#preview { font-variant-numeric: tabular-nums; overflow-wrap: anywhere }
+#preview small { display: block; margin-top: 4px }
+#remove:enabled:hover { background: var(--accent); color: var(--accent-foreground) }
+.compact footer { position: sticky; bottom: 0; background: var(--popover); gap: 8px }
 @media (max-width: 520px) {
   .controls { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 5px }
   label { grid-column: 1 / -1 }
