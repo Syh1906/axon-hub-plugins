@@ -12,7 +12,7 @@
 
 在[索引](../../registry.json)中找到所需的插件标识，核对 `versions` 下的版本和 `axonhubVersion` 要求。还要阅读插件目录的说明，确认当前宿主支持它使用的扩展。相同基础版本的不同维护分支可能提供不同能力。
 
-[潮闸](../../plugins/tidegate/)还要求宿主支持 `apply_model_circuit_breaker`。这个插件的版本范围和所需能力分别写在 `requires.axonhubVersion` 和 `requires.capabilities` 中，版本记录省略顶层 `axonhubVersion`，旧宿主会跳过该版本。请先升级到支持潮闸的宿主。
+使用[潮闸](../../plugins/tidegate/)前，请先将宿主升级到 `v1.0.0-rc1-fork.57` 或更新版本。fork.55 和 fork.56 缺少重试修复，市场会跳过潮闸。手动上传安装包时也请先升级宿主。
 
 如果宿主已接入此索引，可在「插件 → 插件市场」核对插件标识和版本后直接安装。若市场不可用，可下载对应的 `.axplugin` 文件并手动上传。
 

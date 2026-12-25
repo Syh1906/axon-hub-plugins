@@ -1,4 +1,5 @@
 import { parseAmount, previewFormatter, previewGroup, readGroup, reportingPeriod } from './settings.js';
+import { startQuick } from './quick.js';
 
 const ui = window.axonhub;
 const get = id => document.getElementById(id);
@@ -33,12 +34,18 @@ async function start() {
     pending: text('尚未提交', 'Not submitted'),
     failed: text('保存失败', 'Save failed'),
     amount: text('请输入非负金额，最多 8 位小数。', 'Enter a nonnegative amount with up to 8 decimal places.'),
+    delta: text('请输入增减金额，最多 8 位小数。', 'Enter a signed amount with up to 8 decimal places.'),
+    negative: text('本月总额不能为负，请调整或移除临时额度。', 'The monthly total cannot be negative. Adjust or remove this month’s change.'),
     limit: text('每组总额必须小于 10,000,000。', 'Each allowance must be less than 10,000,000.'),
     GROUP_PREVIEW_EXPIRED: text('月份已切换，请重新预览', 'Month changed. Reopen to review.'),
     GROUP_ACTION_CHANGED: text('插件已停用或更新', 'Plugin disabled or updated'),
     GROUP_ACCESS_UNAVAILABLE: text('无法核实分组编辑权限', 'Cannot verify group access'),
     FORBIDDEN: text('无权修改，请检查登录状态和权限', 'Sign in again or check permissions'),
   };
+  if (context.presentation === 'popover') {
+    return startQuick({ row: groups[0], currency, month, validUntil, text, money, messages });
+  }
+  document.querySelector('main').hidden = false;
   get('scope').textContent = text('已选 ' + groups.length + ' 个分组', groups.length + ' groups selected') + ' · ' + month + ' · ' + currency + ' · ' + timezone;
   const fixedTitle = text('每月固定', 'Monthly base');
   const tempTitle = text('本月临时', 'This month');
@@ -46,8 +53,9 @@ async function start() {
   get('temp-label').textContent = tempTitle;
   for (const select of [fixed, temporary]) {
     select.add(new Option(text('不修改', 'Keep'), 'keep'));
-    if (select === temporary) select.add(new Option(text('追加', 'Add'), 'add'));
+    if (select === temporary) select.add(new Option(text('增减', 'Adjust'), 'add'));
     select.add(new Option(text('设为', 'Set to'), 'set'));
+    select.add(new Option(text('移除', 'Remove'), 'remove'));
   }
   for (const input of [base, extra]) {
     input.setAttribute('aria-label', (input === base ? fixedTitle : tempTitle) + ' · ' + currency);
@@ -88,26 +96,26 @@ async function start() {
 
   function preview() {
     if (locked) return;
-    base.hidden = fixed.value === 'keep';
-    extra.hidden = temporary.value === 'keep';
+    base.hidden = fixed.value !== 'set';
     const append = temporary.value === 'add';
-    let nextFixed = null;
-    let nextTemp = null;
+    extra.hidden = !append && temporary.value !== 'set';
+    extra.inputMode = append ? 'text' : 'decimal';
+    let nextFixed = fixed.value === 'remove' ? null : undefined;
+    let nextTemp = temporary.value === 'remove' ? 0n : undefined;
     let problem = '';
     try {
       if (!base.hidden) nextFixed = parseAmount(base.value);
-      if (!extra.hidden) nextTemp = parseAmount(extra.value);
+      if (!extra.hidden) nextTemp = parseAmount(extra.value, append);
     } catch (error) {
       problem = messages[error.message];
     }
     const hint = get('hint');
-    hint.textContent = text('固定额从本月起生效。临时额只限本月，设为 0 可清空。', 'The base carries forward. Set this month’s adjustment to 0 to clear it.');
-    if (append && nextTemp !== null) {
-      hint.textContent = text('每组各加 ' + money(nextTemp) + '，仅本月有效。', 'Add ' + money(nextTemp) + ' per group for this month only.');
-    }
+    hint.textContent = append
+      ? text('正数增加，负数减少。每组在原有额度上调整，仅本月有效。', 'Positive adds, negative subtracts. Applies to each group this month only.')
+      : text('固定额从本月起生效。两项均移除后恢复为未设置。', 'The base takes effect this month. Remove both to return to Not set.');
     get('rows').replaceChildren();
     changes = [];
-    let overLimit = false;
+    let rowProblem = '';
     for (const row of rows) {
       if (row.issue) {
         addRow(row, row.issue);
@@ -118,7 +126,7 @@ async function start() {
       try {
         next = previewGroup(row, currency, month, current, nextFixed, nextTemp, append);
       } catch (error) {
-        overLimit = true;
+        rowProblem = messages[error.message];
         addRow(row, messages[error.message]);
         continue;
       }
@@ -128,7 +136,7 @@ async function start() {
       tr.insertCell().textContent = problem ? '—' : money(next.total);
       if (next.change) changes.push(next.change);
     }
-    status.textContent = problem || (overLimit ? messages.limit : '');
+    status.textContent = problem || rowProblem;
     save.disabled = !!status.textContent || changes.length === 0;
     const count = save.disabled ? 0 : changes.length;
     save.textContent = text('保存 ' + count + ' 个分组', 'Save ' + count + (count === 1 ? ' group' : ' groups'));
@@ -164,8 +172,8 @@ async function start() {
     get('rows').replaceChildren();
     for (const [row, issue] of unresolved) addRow(row, issue);
     status.textContent = text(
-      '已保存 ' + completed + ' 组，' + unresolved.length + ' 组待处理。请关闭后重新核对，避免重复追加。',
-      completed + ' saved, ' + unresolved.length + ' unresolved. Reopen to verify before adding again.'
+      '已保存 ' + completed + ' 组，' + unresolved.length + ' 组待处理。请关闭后重新核对，避免重复调整。',
+      completed + ' saved, ' + unresolved.length + ' unresolved. Reopen to verify before adjusting again.'
     );
     cancel.disabled = false;
     cancel.textContent = text('关闭', 'Close');
@@ -175,7 +183,7 @@ async function start() {
 }
 
 start().catch(() => {
-  form.hidden = save.hidden = true;
+  form.hidden = get('quick').hidden = save.hidden = true;
   cancel.textContent = text('关闭', 'Close');
   status.textContent = text('无法读取分组或报表时间，请关闭后重试。', 'Could not load the groups or reporting period. Close and reopen this dialog.');
 });

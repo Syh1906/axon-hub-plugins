@@ -4,7 +4,7 @@
 
 ## 安装和授权
 
-1. 先确认宿主支持模型熔断。市场版 1.0.0 对应 [AxonHub v1.0.0-rc1-fork.55](https://github.com/Syh1906/axon-hub/releases/tag/v1.0.0-rc1-fork.55) 引入的能力。较早的 fork 版本即使基础版本相同也无法运行。
+1. 使用 [AxonHub v1.0.0-rc1-fork.57](https://github.com/Syh1906/axon-hub/releases/tag/v1.0.0-rc1-fork.57) 或更新版本。fork.55 和 fork.56 缺少重试修复，市场会跳过潮闸。手动安装也请先升级宿主。
 2. 在宿主中设置好模型关联、密钥可用的渠道、优先级和重试次数。按[安装指南](../../docs/manuals/install.md)安装 `syh1906.tidegate`，初始状态为停用。
 3. 由站点所有者在插件详情添加规则或导入旧配置，核对并保存，再授予 `apply_model_circuit_breaker` 并启用。这项权限让宿主在已有候选中跳过处于冷却期的主模型。插件包只包含声明，不运行脚本，也不申请网络访问。
 
@@ -21,7 +21,7 @@
 
 ## 从编译期扩展迁移
 
-备份[编译期扩展](../../extensions/tidegate/)的 JSON 文件，切换到支持潮闸的标准宿主镜像。在插件详情选择「导入旧配置」，核对规则和三个数值后保存。导入只替换草稿中的规则，取消可放弃更改。可以对照[示例配置](../../extensions/tidegate/tidegate.example.json)核对格式，示例编号和模型名均为虚构值。市场版忽略 `stateDir`，不读取原冷却文件。
+备份[编译期扩展](../../extensions/tidegate/)的 JSON 文件，切换到支持潮闸的标准宿主镜像。在插件详情选择「导入旧配置」，核对规则和三个数值后保存。导入只替换草稿中的规则，取消可放弃更改。可以对照[示例配置](../../extensions/tidegate/tidegate.example.json)核对格式，示例编号和模型名均为虚构值。支持 `stateDir: null` 和 `Model` 等字段名大小写变体。模型名区分大小写。市场版忽略 `stateDir`，不读取原冷却文件。
 
 ## 验证、停用与升级
 

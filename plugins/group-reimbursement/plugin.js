@@ -20,10 +20,14 @@ export function groupReport(batch) {
     try {
       quota = readAllowance(group.config, batch.currency, batch.month);
     } catch (error) {
-      if (error.message !== 'invalid' && error.message !== 'limit') throw error;
+      if (!['invalid', 'limit', 'negative'].includes(error.message)) throw error;
+    }
+    const limit = quota?.total ?? null;
+    if (batch.slot === 'key-group.columns') {
+      if (!quota) return { groupID: group.groupID, unavailable: true };
+      return { groupID: group.groupID, values: { reimbursement: amount(limit) } };
     }
     const usage = group.unpriced ? null : costUnits(group.cost);
-    const limit = quota?.total ?? null;
     const complete = usage !== null && limit !== null;
     const covered = complete ? (usage < limit ? usage : limit) : null;
     let status;

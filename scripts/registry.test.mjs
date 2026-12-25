@@ -31,6 +31,23 @@ test('升级保留旧版，重复版本不能更换包', () => {
   assert.deepEqual(next.plugins[0].versions[1], first.plugins[0].versions[0])
 })
 
+test('分组列表版本仅声明嵌套的宿主要求，旧版仍可独立匹配', () => {
+  const first = JSON.parse(prepareRelease(empty, 'demo', example, bytes).json)
+  const manifest = { ...example, version: '1.1.0', permissions: ['write_group_settings', 'show_group_list'] }
+  const next = JSON.parse(prepareRelease(first, 'demo', manifest, bytes).json)
+  const [added, old] = next.plugins[0].versions
+  assert.equal('axonhubVersion' in added, false)
+  assert.deepEqual(added.requires, { axonhubVersion: '^1.0.0', capabilities: ['show_group_list'] })
+  assert.deepEqual(old, first.plugins[0].versions[0])
+  added.axonhubVersion = '^1.0.0'
+  assert.throws(() => checkRegistry(next), /requires/)
+  delete added.axonhubVersion
+  for (const capabilities of [[], ['unknown'], ['show_group_list', 'unknown'], ['apply_model_circuit_breaker'], ['model_circuit_breaker_v2']]) {
+    added.requires.capabilities = capabilities
+    assert.throws(() => checkRegistry(next), /requires/)
+  }
+})
+
 test('拒绝跨仓库地址、非法摘要、重复标识和目录不匹配', () => {
   const first = JSON.parse(prepareRelease(empty, 'demo', example, bytes).json)
   const [plugin] = first.plugins
