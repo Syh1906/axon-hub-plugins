@@ -3,6 +3,7 @@ import { readFileSync } from 'node:fs'
 import { pathToFileURL } from 'node:url'
 
 const releases = 'https://github.com/Syh1906/axon-hub-plugins/releases/download'
+const groupList = 'show_group_list'
 const slugPattern = /^[a-z0-9]+(?:-[a-z0-9]+)*$/
 const versionPattern = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/
 
@@ -42,11 +43,20 @@ export function checkRegistry(index) {
     required(description, `${id}.description`)
     if (!Array.isArray(versions) || !versions.length) throw new Error(`${id} 缺少发布版本。`)
     const seen = new Set()
-    for (const { version, url, sha256, axonhubVersion } of versions) {
+    for (const { version, url, sha256, axonhubVersion, requires } of versions) {
       const expected = packageInfo(slug, version)
       if (seen.has(version)) throw new Error(`${id} 的版本 ${version} 已存在。`)
       seen.add(version)
-      required(axonhubVersion, `${id}.axonhubVersion`)
+      if (requires === undefined) {
+        required(axonhubVersion, `${id}.axonhubVersion`)
+      } else {
+        const capabilities = requires?.capabilities
+        if (axonhubVersion !== undefined || !Array.isArray(capabilities) ||
+            capabilities.length !== 1 || capabilities[0] !== groupList) {
+          throw new Error(`${id} 的 requires 必须单独声明支持的宿主能力。`)
+        }
+        required(requires.axonhubVersion, `${id}.requires.axonhubVersion`)
+      }
       if (url !== expected.url) throw new Error(`${id} 的下载地址应为 ${expected.url}`)
       if (typeof sha256 !== 'string' || !/^[0-9a-f]{64}$/.test(sha256)) {
         throw new Error(`${id} 的 ${version} 缺少有效的 SHA-256。`)
@@ -76,7 +86,11 @@ export function prepareRelease(index, slug, manifest, archive) {
   const sha256 = createHash('sha256').update(archive).digest('hex')
   const prior = index.plugins.find(plugin => plugin.id === id)
   for (const old of prior?.versions ?? []) checkUpgrade(slug, old.version, version)
-  const entry = { id, name, description, versions: [{ version, url, sha256, axonhubVersion }, ...(prior?.versions ?? [])] }
+  // 旧宿主只读取顶层版本范围，省略它可以让旧宿主继续选择上一个兼容版本。
+  const requirement = manifest.permissions?.includes(groupList)
+    ? { requires: { axonhubVersion, capabilities: [groupList] } }
+    : { axonhubVersion }
+  const entry = { id, name, description, versions: [{ version, url, sha256, ...requirement }, ...(prior?.versions ?? [])] }
   const plugins = prior ? index.plugins.map(plugin => plugin === prior ? entry : plugin) : [...index.plugins, entry]
   const next = { ...index, plugins }
   checkRegistry(next)

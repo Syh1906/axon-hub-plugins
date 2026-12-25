@@ -18,6 +18,8 @@
 
 ## 核对发布结果
 
+申请 `show_group_list` 的插件需要宿主支持密钥分组列表扩展。插件清单仍填写 `axonhubVersion`。发布脚本将这个范围写入索引版本的 `requires.axonhubVersion`，并将 `requires.capabilities` 设为 `["show_group_list"]`。确认该版本没有顶层 `axonhubVersion`，让旧宿主跳过它并继续使用兼容版本。
+
 工作流从合并后的源码重新打包，为每个插件创建独立的 [Release](https://github.com/Syh1906/axon-hub-plugins/releases)。例如 `plugins/demo/` 的 `1.0.0` 对应标签 `demo-v1.0.0` 和附件 `demo-1.0.0.axplugin`。
 
 同一 PR 的所有安装包都要下载回读，逐字节核对通过后才一次性更新 [registry.json](../../registry.json)。如果其他操作同时改了索引，工作流会停止写入。请核对索引里的版本、下载地址、摘要和兼容范围，再按[安装指南](install.md)验证实际下载的文件。
