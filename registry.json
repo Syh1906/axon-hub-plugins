@@ -7,6 +7,17 @@
       "description": "按密钥分组设置每月固定和本月临时报销额度，在用量页及分组月榜核对超额费用，随 Excel 导出明细。",
       "versions": [
         {
+          "version": "0.2.0",
+          "url": "https://github.com/Syh1906/axon-hub-plugins/releases/download/group-reimbursement-v0.2.0/group-reimbursement-0.2.0.axplugin",
+          "sha256": "6557b83803841e1da6a6b1c34c555e018d724c1e485db62554ab78dfae252887",
+          "requires": {
+            "axonhubVersion": "^1.0.0",
+            "capabilities": [
+              "show_group_list"
+            ]
+          }
+        },
+        {
           "version": "0.1.0",
           "url": "https://github.com/Syh1906/axon-hub-plugins/releases/download/group-reimbursement-v0.1.0/group-reimbursement-0.1.0.axplugin",
           "sha256": "7b9fb2a9ee8137b2c828ba81cd5c1b9dee96a2b909554089d5e58e9df98f1ad5",
