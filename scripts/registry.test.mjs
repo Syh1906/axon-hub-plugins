@@ -42,7 +42,7 @@ test('分组列表版本仅声明嵌套的宿主要求，旧版仍可独立匹�
   added.axonhubVersion = '^1.0.0'
   assert.throws(() => checkRegistry(next), /requires/)
   delete added.axonhubVersion
-  for (const capabilities of [[], ['unknown'], ['show_group_list', 'unknown'], ['apply_model_circuit_breaker']]) {
+  for (const capabilities of [[], ['unknown'], ['show_group_list', 'unknown'], ['apply_model_circuit_breaker'], ['model_circuit_breaker_v2']]) {
     added.requires.capabilities = capabilities
     assert.throws(() => checkRegistry(next), /requires/)
   }

@@ -4,6 +4,9 @@ import { pathToFileURL } from 'node:url'
 
 const releases = 'https://github.com/Syh1906/axon-hub-plugins/releases/download'
 const groupList = 'show_group_list'
+const circuitGrant = 'apply_model_circuit_breaker'
+// fork.55 和 fork.56 已有熔断权限，但缺少重试修复。
+const tidegateCapability = 'model_circuit_breaker_v2'
 const slugPattern = /^[a-z0-9]+(?:-[a-z0-9]+)*$/
 const versionPattern = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/
 
@@ -47,13 +50,14 @@ export function checkRegistry(index) {
       const expected = packageInfo(slug, version)
       if (seen.has(version)) throw new Error(`${id} 的版本 ${version} 已存在。`)
       seen.add(version)
-      if (requires === undefined) {
+      if (slug !== 'tidegate' && requires === undefined) {
         required(axonhubVersion, `${id}.axonhubVersion`)
       } else {
+        const expectedCapability = slug === 'tidegate' ? tidegateCapability : groupList
         const capabilities = requires?.capabilities
         if (axonhubVersion !== undefined || !Array.isArray(capabilities) ||
-            capabilities.length !== 1 || capabilities[0] !== groupList) {
-          throw new Error(`${id} 的 requires 必须单独声明支持的宿主能力。`)
+            capabilities.length !== 1 || capabilities[0] !== expectedCapability) {
+          throw new Error(`${id} 的 requires 必须单独声明 ${expectedCapability}。`)
         }
         required(requires.axonhubVersion, `${id}.requires.axonhubVersion`)
       }
@@ -86,9 +90,15 @@ export function prepareRelease(index, slug, manifest, archive) {
   const sha256 = createHash('sha256').update(archive).digest('hex')
   const prior = index.plugins.find(plugin => plugin.id === id)
   for (const old of prior?.versions ?? []) checkUpgrade(slug, old.version, version)
+  const permissions = manifest.permissions ?? []
+  if (!Array.isArray(permissions)) throw new Error(`${id} 的 permissions 必须为数组。`)
+  if (slug === 'tidegate' ? permissions.length !== 1 || permissions[0] !== circuitGrant : permissions.includes(circuitGrant)) {
+    throw new Error('模型熔断权限仅供潮闸单独申请。')
+  }
   // 旧宿主只读取顶层版本范围，省略它可以让旧宿主继续选择上一个兼容版本。
-  const requirement = manifest.permissions?.includes(groupList)
-    ? { requires: { axonhubVersion, capabilities: [groupList] } }
+  const capability = slug === 'tidegate' ? tidegateCapability : permissions.find(value => value === groupList)
+  const requirement = capability
+    ? { requires: { axonhubVersion, capabilities: [capability] } }
     : { axonhubVersion }
   const entry = { id, name, description, versions: [{ version, url, sha256, ...requirement }, ...(prior?.versions ?? [])] }
   const plugins = prior ? index.plugins.map(plugin => plugin === prior ? entry : plugin) : [...index.plugins, entry]
