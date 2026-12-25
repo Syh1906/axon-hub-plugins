@@ -24,6 +24,24 @@
           "axonhubVersion": "^1.0.0"
         }
       ]
+    },
+    {
+      "id": "syh1906.tidegate",
+      "name": "潮闸 Tidegate",
+      "description": "主模型连续限流或发生上游故障时切换到可用模型，冷却后自动尝试恢复。",
+      "versions": [
+        {
+          "version": "1.0.0",
+          "url": "https://github.com/Syh1906/axon-hub-plugins/releases/download/tidegate-v1.0.0/tidegate-1.0.0.axplugin",
+          "sha256": "6c25280e57683da9c2a407fa66cc0b9b5cd93703ea3409f6fd2c02a37d932ebe",
+          "requires": {
+            "axonhubVersion": "^1.0.0",
+            "capabilities": [
+              "model_circuit_breaker_v2"
+            ]
+          }
+        }
+      ]
     }
   ]
 }
