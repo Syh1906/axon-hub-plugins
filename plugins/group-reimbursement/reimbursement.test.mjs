@@ -12,9 +12,10 @@ function adjust(original, fixed, extra, append = false, period = month) {
     fixed === null ? undefined : parseAmount(fixed), extra === null ? undefined : parseAmount(extra, append), append);
 }
 
-function report(config, period = month, cost = '186.5', unpriced = 0, currency = 'USD') {
-  const groups = [{ groupID: 5, cost, unpriced, config }];
-  return groupReport({ groups, month: period, currency })[0].values;
+function report(config, period = month, cost = '186.5', unpriced = 0, currency = 'USD', priced = undefined) {
+  const group = { groupID: 5, cost, unpriced, config };
+  if (priced !== undefined) group.priced = priced;
+  return groupReport({ groups: [group], month: period, currency })[0].values;
 }
 
 test('分组列表只取本月配置，增减可跨过固定额，但总额不能为负', () => {
@@ -109,11 +110,65 @@ test('未设置、明确为零、未计价、费用低于额度分别处理', ()
   const value = adjust(row, '200', null).change.value;
   assert.equal(report(value).excess, 0);
   assert.equal(report(value).covered, 186.5);
-  const unpriced = report(value, month, '186.5', 1);
-  assert.equal(unpriced.status, '待核验');
-  assert.equal(unpriced.allowance, 200);
-  assert.equal(unpriced.covered, null);
-  assert.equal(unpriced.excess, null);
+  // 已有已计价费用且存在未计价请求时，按已计价金额计算展示，同时保留「待核验」状态。
+  const partial = report(value, month, '186.5', 1, 'USD', 10);
+  assert.equal(partial.status, '待核验');
+  assert.equal(partial.allowance, 200);
+  assert.equal(partial.cost, 186.5);
+  assert.equal(partial.covered, 186.5);
+  assert.equal(partial.excess, 0);
+  const partialExcess = report(value, month, '230.25', 2, 'USD', 10);
+  assert.equal(partialExcess.status, '待核验');
+  assert.equal(partialExcess.cost, 230.25);
+  assert.equal(partialExcess.covered, 200);
+  assert.equal(partialExcess.excess, 30.25);
+  // 全无已计价账单（priced=0）且存在未计价请求时，金额留空，避免误显示为 0 元。
+  const allUnpriced = report(value, month, '0', 3, 'USD', 0);
+  assert.equal(allUnpriced.status, '待核验');
+  assert.equal(allUnpriced.allowance, 200);
+  assert.equal(allUnpriced.cost, null);
+  assert.equal(allUnpriced.covered, null);
+  assert.equal(allUnpriced.excess, null);
+  // 新宿主明确传入 priced>0 且费用为 0 时，区分真实零元与全无账单。
+  const confirmedZero = report(value, month, '0', 1, 'USD', 2);
+  assert.equal(confirmedZero.status, '待核验');
+  assert.equal(confirmedZero.cost, 0);
+  assert.equal(confirmedZero.covered, 0);
+  assert.equal(confirmedZero.excess, 0);
+  // 空消费或仅有免计费请求（unpriced=0, priced=0, cost=0）确认为零元并标为已计价。
+  const zeroSpend = report(value, month, '0', 0, 'USD', 0);
+  assert.equal(zeroSpend.status, '已计价');
+  assert.equal(zeroSpend.cost, 0);
+  assert.equal(zeroSpend.covered, 0);
+  assert.equal(zeroSpend.excess, 0);
+  // 非法 priced 值（NaN / 负数）保持 fail-closed 留空，不误显为 0 元。
+  for (const invalidPriced of [Number.NaN, -1]) {
+    const invalid = report(value, month, '0', 1, 'USD', invalidPriced);
+    assert.equal(invalid.status, '待核验');
+    assert.equal(invalid.cost, null);
+    assert.equal(invalid.covered, null);
+    assert.equal(invalid.excess, null);
+  }
+  // 英文导出下部分已计价与未计价并存返回 Needs review 与已计价金额。
+  const enPartial = groupReport({
+    exportLocale: 'en', month, currency: 'USD',
+    groups: [{ groupID: 5, cost: '186.5', unpriced: 1, priced: 10, config: value }],
+  })[0].values;
+  assert.equal(enPartial.status, 'Needs review');
+  assert.equal(enPartial.cost, 186.5);
+  assert.equal(enPartial.covered, 186.5);
+  assert.equal(enPartial.excess, 0);
+  // 兼容旧宿主（未传 priced）：cost=0 且 unpriced>0 保守留空，cost>0 正常展示。
+  const legacyZero = report(value, month, '0', 1);
+  assert.equal(legacyZero.status, '待核验');
+  assert.equal(legacyZero.cost, null);
+  assert.equal(legacyZero.covered, null);
+  assert.equal(legacyZero.excess, null);
+  const legacyNonZero = report(value, month, '186.5', 1);
+  assert.equal(legacyNonZero.status, '待核验');
+  assert.equal(legacyNonZero.cost, 186.5);
+  assert.equal(legacyNonZero.covered, 186.5);
+  assert.equal(legacyNonZero.excess, 0);
   assert.equal(report({ USD: { [month]: {} } }).status, '配置异常');
 });
 

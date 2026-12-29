@@ -27,7 +27,12 @@ export function groupReport(batch) {
       if (!quota) return { groupID: group.groupID, unavailable: true };
       return { groupID: group.groupID, values: { reimbursement: amount(limit) } };
     }
-    const usage = group.unpriced ? null : costUnits(group.cost);
+    const parsedCost = costUnits(group.cost);
+    // 存在未计价请求且费用为 0 时：仅在新宿主明确传入 priced > 0 时确认零元；
+    // 全无已计价账单、旧宿主未传 priced 或非法值均按未知留空，避免误显为 0 元。
+    const unknownCost = Boolean(group.unpriced) && parsedCost === 0n &&
+      !(typeof group.priced === 'number' && group.priced > 0);
+    const usage = unknownCost ? null : parsedCost;
     const complete = usage !== null && limit !== null;
     const covered = complete ? (usage < limit ? usage : limit) : null;
     let status;
