@@ -3,7 +3,7 @@
   "id": "syh1906.group-reimbursement",
   "name": "分组额度报销管理",
   "description": "按密钥分组设置每月固定和本月临时报销额度，在用量页及分组月榜核对超额费用，随 Excel 导出明细。",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "axonhubVersion": "^1.0.0",
   "pluginApiVersion": 1,
   "permissions": ["write_group_settings", "show_group_list", "show_group_summary", "show_group_columns"],
